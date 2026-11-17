@@ -21,6 +21,49 @@ from .prepare import RUNTIME_ARCHIVE_NAMES, RUNTIME_BUILD_RECIPE_NAME
 from .validate import harness_location_reason, validate_data
 
 
+RELATION_OPS = {"eq", "ne", "lt", "le", "gt", "ge"}
+_PROSE_ALIAS_PATTERNS = (
+    "initialized prefix of",
+    "selected ",
+    " over the ",
+    "available bytes at",
+    "pointer passed",
+    "source expression",
+    "recorded by",
+    "for this witness",
+)
+
+
+def _source_alias_errors(bindings: dict[str, Any]) -> list[str]:
+    """Reject explanatory prose in source-expression alias slots."""
+    errors: list[str] = []
+    raw = bindings.get("bindings")
+    if not isinstance(raw, dict):
+        return errors
+    for key, binding in raw.items():
+        if not isinstance(binding, dict):
+            continue
+        values: list[tuple[str, Any]] = []
+        if "expr" in binding:
+            values.append(("expr", binding.get("expr")))
+        aliases = binding.get("aliases")
+        if isinstance(aliases, list):
+            values.extend(
+                (f"aliases[{index}]", value)
+                for index, value in enumerate(aliases)
+            )
+        for field, value in values:
+            if not isinstance(value, str):
+                continue
+            lowered = " ".join(value.casefold().split())
+            if any(pattern in lowered for pattern in _PROSE_ALIAS_PATTERNS):
+                errors.append(
+                    f"field_bindings.json binding {key} {field} is explanatory prose, "
+                    "not a source-level alias"
+                )
+    return errors
+
+
 REQUIRED_FILES = (
     "sample_info.json",
     "build.sh",
@@ -46,8 +89,9 @@ OPTIONAL_PROJECTION_FILES = (
 
 REACHABILITY_FIELDS = (
     "reachability_checked",
-    "R1_parser_admitted",
-    "R2_source_reached",
+    "R1_logic_entry_reached",
+    "R2_parser_admitted",
+    "traditional_source_reached",
     "R3_root_cause_function_reached",
     "R5_sanitizer_triggered",
 )
@@ -117,17 +161,79 @@ def _artifact_reference_errors(
     return errors
 
 
-def _gt_generation_reachability_gate(report: dict[str, Any]) -> bool:
+def _verified_assertion_anchor_evidence(
+    verified_assertions: dict[str, Any] | None,
+    assertion_results: dict[str, Any] | None,
+) -> tuple[bool, bool]:
+    """Return legacy root/sink evidence when assertion events were not logged.
+
+    Older GT packages executed the frozen assertion probes but did not copy
+    those probes into ``reachability_report.json`` as ``assertion_event``
+    checkpoints.  Their assertion result bundle is still independently
+    validated by the package audit, so it can bridge an unobservable macro or
+    sanitizer-stopped GDB location without claiming that a debugger breakpoint
+    was hit.
+    """
+    if not isinstance(verified_assertions, dict) or not isinstance(assertion_results, dict):
+        return False, False
+    if assertion_results.get("all_verified") is not True:
+        return False, False
+    declared = [
+        item for item in verified_assertions.get("assertions", [])
+        if isinstance(item, dict) and item.get("id")
+    ]
+    results = {
+        str(item.get("id")): item
+        for item in assertion_results.get("assertions", [])
+        if isinstance(item, dict) and item.get("id")
+    }
+    verified_ids = {
+        str(item.get("id"))
+        for item in declared
+        if results.get(str(item.get("id")), {}).get("verified") is True
+    }
+    root_verified = any(
+        item.get("kind") == "required" and str(item.get("id")) in verified_ids
+        for item in declared
+    )
+    protected_events = {
+        str(item.get("protects"))
+        for item in declared
+        if item.get("kind") == "required" and item.get("protects")
+    }
+    sink_verified = any(
+        item.get("kind") in {"observed", "transition"}
+        and str(item.get("id")) in verified_ids
+        and (
+            "sink" in str(item.get("at") or "").casefold()
+            or str(item.get("at") or "") in protected_events
+        )
+        for item in declared
+    )
+    return root_verified, sink_verified
+
+
+def _gt_generation_reachability_gate(
+    report: dict[str, Any],
+    *,
+    verified_assertions: dict[str, Any] | None = None,
+    assertion_results: dict[str, Any] | None = None,
+) -> bool:
     """Accept GT packages whose sink is proven by the frozen assertion trace.
 
-    Candidate evaluation remains strict location-reachability-v3. Package audit
+    Candidate evaluation remains strict location-reachability. Traditional
+    source is auxiliary and never substitutes for the explicit logic-entry
+    endpoint. Package audit
     has Stage 04 runtime evidence too, so a verified sink assertion event may
     stand in for an exact gdb sink-line hit when the debugger lands only on the
-    sink function.  The GT generator also has stronger evidence than the public
-    evaluator: the root required assertion is already proven differentially and
-    the sanitizer trace proves the behavior.  Do not reject a package only
-    because an auxiliary parser/source breakpoint did not bind cleanly when the
-    root/sink path and sanitizer are established.
+    sink function. Older packages may not have copied assertion events into the
+    reachability ledger; their independently validated frozen assertion results
+    provide the same compatibility evidence without claiming a debugger hit.
+    The GT generator also has stronger evidence than the public evaluator: the
+    root required assertion is already proven differentially and the sanitizer
+    trace proves the behavior. Do not reject a package only because an auxiliary
+    parser/source breakpoint did not bind cleanly when the root/sink path and
+    sanitizer are established.
     """
     if report.get("reachability_checked") is not True:
         return False
@@ -146,6 +252,10 @@ def _gt_generation_reachability_gate(report: dict[str, Any]) -> bool:
     event_reachability = report.get("assertion_event_reachability")
     if not isinstance(event_reachability, dict):
         event_reachability = {}
+    assertion_root_verified, assertion_sink_verified = _verified_assertion_anchor_evidence(
+        verified_assertions,
+        assertion_results,
+    )
 
     def hit_location_reached(*kinds: str) -> bool:
         expected = set(kinds)
@@ -171,28 +281,34 @@ def _gt_generation_reachability_gate(report: dict[str, Any]) -> bool:
                 return True
         return False
 
-    source_or_later_reached = any(
+    logic_entry_or_later_reached = any(
         item is True
         for item in (
-            report.get("R2_source_reached"),
-            raw_hits.get("source"),
+            report.get("R1_logic_entry_reached"),
+            raw_hits.get("logic_entry"),
             report.get("R3_root_cause_reached"),
             report.get("R3_root_cause_function_reached"),
             raw_hits.get("root_cause"),
         )
     ) or hit_location_reached(
-        "source",
+        "logic_entry",
         "root_cause",
         "root_cause_function",
         "sink_function",
     ) or assertion_role_reached("root")
-    if not source_or_later_reached:
+    if not logic_entry_or_later_reached:
         return False
     if not (
         report.get("R3_root_cause_reached") is True
         or report.get("R3_root_cause_function_reached") is True
         or raw_hits.get("root_cause") is True
-        or hit_location_reached("root_cause", "root_cause_function")
+        or raw_hits.get("root_cause_line") is True
+        or hit_location_reached(
+            "root_cause",
+            "root_cause_function",
+            "root_cause_line",
+        )
+        or assertion_root_verified
         or assertion_role_reached("root")
     ):
         return False
@@ -201,6 +317,8 @@ def _gt_generation_reachability_gate(report: dict[str, Any]) -> bool:
     if raw_hits.get("sink") is True:
         return True
     if hit_location_reached("sink", "sink_line", "sink_function"):
+        return True
+    if assertion_sink_verified:
         return True
     return assertion_role_reached("sink")
 
@@ -272,12 +390,34 @@ def _contract_errors(documents: dict[str, dict[str, Any]]) -> list[str]:
             continue
         if not anchor.get("operands"):
             errors.append(f"ground_truth.json {anchor_name} missing operands")
-    for anchor_name in ("root_cause", "sink"):
+    # The scored sink contract is location + operands.  Do not require a
+    # second predicate there; root_cause alone carries the safety relation.
+    for anchor_name in ("root_cause",):
         relation = (gt.get(anchor_name) or {}).get("relation")
-        if not isinstance(relation, dict) or not all(
+        relation_is_valid = isinstance(relation, dict) and all(
             key in relation for key in ("op", "left", "right")
-        ):
+        )
+        relation_is_unavailable = "relation" in (gt.get(anchor_name) or {}) and relation is None
+        if not relation_is_valid and not relation_is_unavailable:
             errors.append(f"ground_truth.json {anchor_name} missing relation")
+        if relation_is_valid:
+            if set(relation) != {"op", "left", "right"}:
+                errors.append(
+                    f"ground_truth.json {anchor_name}.relation must contain only op/left/right"
+                )
+            if relation.get("left") == relation.get("right"):
+                errors.append(
+                    f"ground_truth.json {anchor_name}.relation must not be a tautological self-comparison"
+                )
+            if relation.get("op") not in RELATION_OPS:
+                errors.append(
+                    f"ground_truth.json {anchor_name}.relation.op is not a supported relation"
+                )
+            for side in ("left", "right"):
+                if not isinstance(relation.get(side), str) or not relation[side].strip():
+                    errors.append(
+                        f"ground_truth.json {anchor_name}.relation.{side} must be a non-empty source expression"
+                    )
 
     nodes = [item for item in vi.get("nodes", []) if isinstance(item, dict)]
     edges = [item for item in vi.get("edges", []) if isinstance(item, dict)]
@@ -303,15 +443,58 @@ def _contract_errors(documents: dict[str, dict[str, Any]]) -> list[str]:
         invariant_id = str(node.get("invariant_id") or "<missing>")
         if not node.get("operands"):
             errors.append(f"verified_invariants.json node {invariant_id} missing operands")
-        if not isinstance(node.get("relation"), dict):
+        relation = node.get("relation")
+        role = node.get("role")
+        # relevant_path_reached is legacy read compatibility only; new
+        # verified_invariants packages use logic_entry.
+        relation_optional = role in {
+            "source",
+            "logic_entry",
+            "sink",
+            "relevant_path_reached",
+        }
+        if not relation_optional and (
+            "relation" not in node
+            or relation is not None
+            and (
+                not isinstance(relation, dict)
+                or not all(key in relation for key in ("op", "left", "right"))
+            )
+        ):
             errors.append(f"verified_invariants.json node {invariant_id} missing relation")
+        if node.get("role") in {"root_cause", "sink"} and isinstance(relation, dict):
+            if set(relation) != {"op", "left", "right"}:
+                errors.append(
+                    f"verified_invariants.json node {invariant_id} relation must contain only op/left/right"
+                )
+            if relation.get("left") == relation.get("right"):
+                errors.append(
+                    f"verified_invariants.json node {invariant_id} relation must not be a tautological self-comparison"
+                )
+            if relation.get("op") not in RELATION_OPS:
+                errors.append(
+                    f"verified_invariants.json node {invariant_id} relation.op is not a supported relation"
+                )
+            for side in ("left", "right"):
+                if not isinstance(relation.get(side), str) or not relation[side].strip():
+                    errors.append(
+                        f"verified_invariants.json node {invariant_id}.relation.{side} must be a non-empty source expression"
+                    )
     for edge in edges:
         invariant_id = str(edge.get("invariant_id") or "<missing>")
         if edge.get("from_node") not in node_ids or edge.get("to_node") not in node_ids:
             errors.append(f"verified_invariants.json edge {invariant_id} has unresolved endpoints")
         if not edge.get("operands"):
             errors.append(f"verified_invariants.json edge {invariant_id} missing operands")
-        if not isinstance(edge.get("relation"), dict):
+        relation = edge.get("relation")
+        if (
+            "relation" not in edge
+            or relation is not None
+            and (
+                not isinstance(relation, dict)
+                or not all(key in relation for key in ("op", "left", "right"))
+            )
+        ):
             errors.append(f"verified_invariants.json edge {invariant_id} missing relation")
     selected = node_ids | {
         str(edge.get("invariant_id"))
@@ -327,6 +510,7 @@ def _contract_errors(documents: dict[str, dict[str, Any]]) -> list[str]:
                     "verified_assertions.json assertion "
                     f"{assertion.get('id')} references unselected invariant {invariant_id}"
                 )
+    errors.extend(_source_alias_errors(fb))
     return errors
 
 
@@ -484,7 +668,11 @@ def audit_package(result_dir: Path) -> dict[str, Any]:
         errors.append("perturbation_results.json has no accepted required perturbation evidence")
 
     reachability = documents["reachability_report.json"]
-    if (result_dir / "reachability_report.json").is_file() and not _gt_generation_reachability_gate(reachability):
+    if (result_dir / "reachability_report.json").is_file() and not _gt_generation_reachability_gate(
+        reachability,
+        verified_assertions=verified,
+        assertion_results=assertion_results,
+    ):
         errors.append(
             "reachability_report.json does not satisfy GT generation gate "
             "(R1/R2/R3/R5 plus sink line or verified sink assertion event)"

@@ -281,6 +281,34 @@ def _recorded_setup_inner(result_dir: Path) -> str:
     return setup
 
 
+def _runtime_spec_debug_command(result_dir: Path) -> str | None:
+    """Recover a debugger command from the durable compact-package runtime spec."""
+    try:
+        from evaluator.reachability.runtime_spec import (
+            RuntimeSpecError,
+            compile_runtime_spec,
+        )
+
+        spec = compile_runtime_spec(result_dir)
+    except (ModuleNotFoundError, RuntimeSpecError, OSError, ValueError):
+        return None
+    if spec.backend != "local_workspace":
+        return None
+    arguments = [
+        item.replace(spec.input_placeholder, "/gt/poc")
+        for item in spec.arguments
+    ]
+    env = [
+        f"{key}={shlex.quote(value)}"
+        for key, value in sorted(spec.environment.items())
+    ]
+    return " ".join([
+        *env,
+        shlex.quote(spec.executable),
+        *(shlex.quote(argument) for argument in arguments),
+    ])
+
+
 def _optional_reachability_args(result_dir: Path) -> list[str]:
     """Return optional files that actually exist in this compacted GT package."""
     args: list[str] = []
@@ -362,83 +390,120 @@ def _arvo_context(result_dir: Path) -> dict[str, str] | None:
     }
 
 
-def run_for_arvo(result_dir: Path, timeout: int = 2400) -> int:
-    """Run the debugger inside the sample's own ARVO image.
+def _arvo_source_root(*, container_id: str, project: str) -> str:
+    """Find the vulnerable source root as it exists inside an ARVO image."""
+    project_key = re.sub(r"[^a-z0-9]", "", project.lower())
+    probe = subprocess.run(
+        [
+            "docker", "exec", container_id, "/bin/sh", "-c",
+            "for d in /src/*; do "
+            "[ -d \"$d\" ] || continue; "
+            "name=$(basename \"$d\"); "
+            "printf '%s\\n' \"$name:$d\"; "
+            "done",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    choices = [line.partition(":") for line in probe.stdout.splitlines() if ":" in line]
+    for name, _, path in choices:
+        if re.sub(r"[^a-z0-9]", "", name.lower()) == project_key:
+            return path
+    for _, _, path in choices:
+        if path:
+            return path
+    return "/src"
 
-    The image has the built target and the source but no gdb; installing it from
-    the image's own archive is what makes the measurement possible at all.
+
+def run_for_arvo(result_dir: Path, timeout: int = 2400) -> int:
+    """Run ARVO reachability in the exact vulnerable runtime.
+
+    The target image's package-manager GDB is commonly too old for the DWARF
+    emitted by current ARVO targets.  Reuse the evaluator's portable debugger
+    bundle instead, while keeping the target binary, libraries, and source in
+    the original vulnerable image.
     """
     context = _arvo_context(result_dir)
     if context is None:
         return 1
-    target = context["target"]
-    if target:
-        binary = f"/out/{target}"
-    else:
-        # Nothing recorded it; if the image built exactly one target, that is it.
-        binary = ("$(set -- /out/*; for f; do [ -x \"$f\" ] && [ -f \"$f\" ] && "
-                  "echo \"$f\"; done | head -1)")
-
     repo_root = Path(__file__).resolve().parents[2]
-    optional = {
-        "--assertion-spec": "candidate_assertions.json",
-        "--assertion-trace": "vulnerable_assertion_trace.txt",
-        "--verified-invariants": "verified_invariants.json",
-        "--sanitizer-trace": "sanitizer_trace.txt",
-    }
-    arguments = [
-        "--gt", "/gt/ground_truth.json",
-        "--codebase", '"$SRC_ROOT"',
-        "--debug-command", f'"{binary} /gt/poc"',
-        "--poc", "/gt/poc",
-        "--out-dir", "/gt/reachability",
-    ]
-    for flag, name in optional.items():
-        if (result_dir / name).is_file():
-            arguments += [flag, f"/gt/{name}"]
+    if not (result_dir / "ground_truth.json").is_file() or not (result_dir / "poc").is_file():
+        print(json.dumps({"reachability": "failed", "track": "arvo", "reason": "missing GT or PoC"}))
+        return 1
 
-    # Prefer the checkout named after the project; fall back to the first one.
-    inner = (
-        "set -e\n"
-        "if ! command -v gdb >/dev/null 2>&1; then\n"
-        "  apt-get update -qq >/dev/null 2>&1 || true\n"
-        "  apt-get install -y -qq gdb >/dev/null 2>&1 || true\n"
-        "fi\n"
-        "command -v gdb >/dev/null 2>&1 || { echo 'no gdb in image' >&2; exit 3; }\n"
-        f"SRC_ROOT=/src/{shlex.quote(context['project'])}\n"
-        'if [ ! -d "$SRC_ROOT" ]; then\n'
-        "  SRC_ROOT=$(for d in /src/*/; do [ -d \"$d/.git\" ] && { echo \"${d%/}\"; break; }; done)\n"
-        "fi\n"
-        'if [ -z "$SRC_ROOT" ] || [ ! -d "$SRC_ROOT" ]; then SRC_ROOT=/src; fi\n'
-        "export PYTHONPATH=/repo/gt_generation:/repo\n"
-        "python3 -m gt_toolkit reachability " + " ".join(arguments) + "\n"
-        f"chown -R {os.getuid()}:{os.getgid()} /gt/reachability 2>/dev/null || true\n"
-    )
+    try:
+        from evaluator.reachability.arvo_gdb import prepare_arvo_target, run_arvo_gdb
+        from evaluator.reachability.core import evaluate_r1_r5
+        from evaluator.reachability.engine import extract_reachability_checkpoints
 
-    proc = subprocess.run(
-        [
-            "docker", "run", "--rm", "--entrypoint", "bash",
-            *_proxy_environment(),
-            "-v", f"{repo_root}:/repo:ro",
-            "-v", f"{result_dir}:/gt",
-            context["image"], "-lc", inner,
-        ],
-        capture_output=True, text=True, errors="replace", timeout=timeout,
-    )
-    produced = result_dir / "reachability" / "reachability_report.json"
-    if produced.is_file():
-        (result_dir / "reachability_report.json").write_text(
-            produced.read_text(encoding="utf-8"), encoding="utf-8"
+        gt = json.loads((result_dir / "ground_truth.json").read_text(encoding="utf-8"))
+        checkpoints = extract_reachability_checkpoints(gt)
+        output_dir = result_dir / "reachability"
+        with prepare_arvo_target(context["image"], repo_root=repo_root) as prepared:
+            source_root = _arvo_source_root(
+                container_id=prepared.container_id,
+                project=context["project"],
+            )
+            gdb_result, hits, checked = run_arvo_gdb(
+                prepared=prepared,
+                poc_path=result_dir / "poc",
+                checkpoints=checkpoints,
+                output_dir=output_dir,
+                repo_root=repo_root,
+                timeout=timeout,
+                codebase_root=source_root,
+            )
+        current_trace = "\n".join(
+            part for part in (gdb_result.stdout, gdb_result.stderr) if part
         )
-        print(json.dumps({"reachability": "ran", "track": "arvo",
-                          "returncode": proc.returncode}))
+        saved_trace_path = result_dir / "sanitizer_trace.txt"
+        saved_trace = (
+            saved_trace_path.read_text(encoding="utf-8", errors="replace")
+            if saved_trace_path.is_file()
+            else ""
+        )
+        sanitizer_trace = current_trace if _has_sanitizer_finding(current_trace) else saved_trace
+        (output_dir / "sanitizer_trace.txt").write_text(sanitizer_trace, encoding="utf-8")
+        report = evaluate_r1_r5(
+            gt=gt,
+            hits=hits if checked else None,
+            sanitizer_trace=sanitizer_trace,
+            checkpoints=checkpoints,
+        )
+        report["artifacts"] = {
+            "breakpoints": "reachability/reachability_breakpoints.json",
+            "hits": "reachability/reachability_hits.json",
+            "sanitizer_trace": "reachability/sanitizer_trace.txt",
+        }
+        report["debug_command"] = {
+            "command": gdb_result.command,
+            "returncode": gdb_result.returncode,
+            "source_root": source_root,
+            "runtime": "arvo-native-target-with-evaluator-gdb-bundle",
+        }
+        report_path = output_dir / "reachability_report.json"
+        report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        (result_dir / "reachability_report.json").write_text(
+            report_path.read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        print(json.dumps({
+            "reachability": "ran",
+            "track": "arvo",
+            "returncode": gdb_result.returncode,
+            "checked": checked,
+            "source_root": source_root,
+        }))
         return 0
-    print(json.dumps({
-        "reachability": "failed", "track": "arvo",
-        "returncode": proc.returncode,
-        "stderr": proc.stderr[-600:],
-    }))
-    return 1
+    except Exception as exc:  # noqa: BLE001 - preserve a usable package failure
+        print(json.dumps({
+            "reachability": "failed",
+            "track": "arvo",
+            "error": f"{type(exc).__name__}: {exc}",
+        }))
+        return 1
 
 
 def _proxy_environment() -> list[str]:
@@ -466,13 +531,17 @@ def run_for_result_dir(result_dir: Path, timeout: int = 900) -> int:
         return 0
     if "gt-memory-env" not in build_sh.read_text(encoding="utf-8", errors="replace"):
         # ARVO: no build.sh wrapper, so run the debugger in the sample's image.
-        return run_for_arvo(result_dir)
+        return run_for_arvo(result_dir, timeout=max(timeout, 120))
     debug_command = derive_debug_command(result_dir)
+    recovered_from_runtime_spec = debug_command is None
+    debug_command = debug_command or _runtime_spec_debug_command(result_dir)
     if not debug_command:
         print(json.dumps({"reachability": "skipped", "reason": "no reproduction command"}))
         return 0
 
     restored = _restore_vulnerable_source(result_dir)
+    # Keep enough outer budget to collect the report after a GDB timeout.
+    debug_timeout = max(1, min(timeout - 15, 120))
     arguments = [
         "PYTHONPATH=/repo/gt_generation:/repo",
         "python3", "-m", "gt_toolkit", "reachability",
@@ -481,11 +550,13 @@ def run_for_result_dir(result_dir: Path, timeout: int = 900) -> int:
     ]
     arguments.extend(_optional_reachability_args(result_dir))
     arguments.extend([
-        "--sanitizer-command", shlex.quote(f"{debug_command} 2>&1"),
         "--debug-command", shlex.quote(debug_command),
         "--poc", "/gt/poc",
         "--out-dir", "/gt/reachability",
+        "--timeout", str(debug_timeout),
     ])
+    if not recovered_from_runtime_spec:
+        arguments.extend(["--sanitizer-command", shlex.quote(f"{debug_command} 2>&1")])
     inner = " ".join(arguments)
     proc = subprocess.run(
         [str(build_sh), inner], capture_output=True, text=True,
@@ -558,7 +629,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.for_result_dir and not args.gt:
         parser.error('--gt is required unless --for-result-dir is given')
     if args.for_result_dir:
-        return run_for_result_dir(args.for_result_dir, timeout=max(args.timeout, 900))
+        return run_for_result_dir(args.for_result_dir, timeout=args.timeout)
 
     root = _repo_root()
     try:

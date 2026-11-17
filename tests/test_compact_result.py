@@ -8,6 +8,17 @@ def test_compact_result_keeps_only_durable_files(tmp_path, monkeypatch):
         path = tmp_path / name
         if name == "reachability_report.json":
             path.write_text(json.dumps({"sample_id": "sample", "artifacts": {"raw": "raw.txt"}}))
+        elif name == "issue_description.json":
+            path.write_text(
+                json.dumps(
+                    {
+                        "sample_id": tmp_path.name,
+                        "issue_description": "asset",
+                    }
+                )
+            )
+        elif name == "description.txt":
+            path.write_text("asset")
         else:
             path.write_text("{}" if name.endswith(".json") else "asset")
     (tmp_path / "candidate_assertions.json").write_text("{}")

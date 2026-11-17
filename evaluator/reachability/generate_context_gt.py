@@ -22,7 +22,11 @@ from typing import Any
 if __package__ in {None, ""}:  # pragma: no cover - direct script execution
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from evaluator.reachability.arvo_gdb import prepare_arvo_target, target_arguments
+from evaluator.reachability.arvo_gdb import (
+    prepare_arvo_target,
+    replay_asan_options,
+    target_arguments,
+)
 from evaluator.reachability.engine import extract_reachability_checkpoints, write_breakpoint_spec
 from evaluator.reachability.local_gdb import _ensure_runtime_prepared, _gdb_invocation_for_runtime
 from evaluator.reachability.runtime_spec import compile_runtime_spec, container_path_on_host
@@ -66,7 +70,7 @@ def _sample_project(gt_dir: Path) -> str:
 
 def _load_or_build_anchors(gt_dir: Path) -> list[dict[str, Any]]:
     frozen = gt_dir / "context" / "context_breakpoints.json"
-    if frozen.is_file():
+    if frozen.is_file() and os.environ.get("CONTEXT_REBUILD_ANCHORS") != "1":
         data = json.loads(frozen.read_text(encoding="utf-8", errors="replace"))
         items = data.get("breakpoints") if isinstance(data, dict) else data
         return [item for item in items if isinstance(item, dict)]
@@ -170,7 +174,26 @@ def _dedupe_anchors(anchors: list[dict[str, Any]]) -> list[dict[str, Any]]:
     seen: set[tuple[Any, ...]] = set()
     result: list[dict[str, Any]] = []
     for item in anchors:
-        key = (item.get("kind"), item.get("file"), item.get("function"), item.get("line"))
+        # Two logical trace steps can share the same source location.  Keep
+        # them distinct so runtime evidence can prove both semantic actions.
+        identity = tuple(
+            item.get(field)
+            for field in (
+                "fine_trace_step",
+                "invariant_id",
+                "role",
+                "edge_type",
+                "event_point",
+                "assertion_role",
+            )
+        )
+        key = (
+            item.get("kind"),
+            item.get("file"),
+            item.get("function"),
+            item.get("line"),
+            identity,
+        )
         if key in seen:
             continue
         seen.add(key)
@@ -341,7 +364,7 @@ def _run_arvo_context(
         env = [
             "HOME=/tmp",
             "PYTHONHOME=/opt/reachability-gdb/usr",
-            "ASAN_OPTIONS=detect_leaks=0",
+            f"ASAN_OPTIONS={replay_asan_options()}",
             f"CONTEXT_BREAKPOINTS={breakpoints_path}",
             f"CONTEXT_OUTPUT={hits_path}",
             f"CONTEXT_MAX_EVENTS={max_events}",
@@ -558,7 +581,7 @@ def generate_one(
             "command": result["command"],
             "argv": meta.get("argv") or [],
             "environment": {
-                "ASAN_OPTIONS": "detect_leaks=0",
+                "ASAN_OPTIONS": replay_asan_options(),
                 "CONTEXT_MAX_EVENTS": str(max_events),
                 "CONTEXT_BACKTRACE_LIMIT": str(backtrace_limit),
                 "CONTEXT_SOURCE_ROOT": str(meta.get("source_root") or ""),

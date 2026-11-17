@@ -221,7 +221,26 @@ def validate_invariant_bindings(
             section_by_id[invariant_id] = section
         if not item.get("operands"):
             errors.append(f"{section} invariant {invariant_id or '<missing>'} missing operands")
-        if not isinstance(item.get("relation"), dict):
+        relation = item.get("relation")
+        role = item.get("role")
+        # source, logic_entry, and sink are canonical location/operand anchors.
+        # relevant_path_reached is accepted only while reading historical
+        # packages. A root-cause node is the only scored node that may carry a
+        # semantic relation, and it may be null for non-scalar obligations.
+        relation_optional = role in {
+            "source",
+            "logic_entry",
+            "sink",
+            "relevant_path_reached",
+        }
+        if not relation_optional and (
+            "relation" not in item
+            or relation is not None
+            and (
+                not isinstance(relation, dict)
+                or not all(field in relation for field in ("op", "left", "right"))
+            )
+        ):
             errors.append(f"{section} invariant {invariant_id or '<missing>'} missing relation")
 
     node_ids = {
@@ -273,12 +292,15 @@ def validate_invariant_bindings(
                     )
             else:
                 covered.add(invariant_id)
+    # Source and logic-entry nodes are taint/reachability anchors, not safety
+    # obligations. Historical relevant_path_reached nodes are read-only
+    # compatibility. These nodes do not require a synthetic
+    # eq(x,x) relation or a required assertion merely to remain in the
+    # verified graph.  Root cause and intermediate transition nodes still do.
     source_identity_nodes = {
         str(node.get("invariant_id"))
         for node in nodes
-        if node.get("role") == "source"
-        and isinstance(node.get("relation"), dict)
-        and node["relation"].get("op") == "same_object"
+        if node.get("role") in {"source", "logic_entry", "relevant_path_reached"}
     }
     for invariant_id in sorted(selected - covered - source_identity_nodes):
         errors.append(f"invariant {invariant_id} has no assertion")
@@ -1075,7 +1097,7 @@ def build_verified_invariants(
         is_source_identity = (
             node.get("role") == "source"
             and isinstance(relation, dict)
-            and relation.get("op") == "same_object"
+            and relation.get("op") == "eq"
         )
         return (
             invariant_id in verified_invariant_ids

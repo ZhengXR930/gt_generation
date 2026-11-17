@@ -89,6 +89,40 @@ def test_package_audit_accepts_runtime_build_contract_without_archive(tmp_path):
     assert errors == []
 
 
+def test_reachability_gate_accepts_legacy_verified_assertion_anchors():
+    report = {
+        "reachability_checked": True,
+        "R1_parser_admitted": True,
+        "R2_source_reached": True,
+        "R3_root_cause_function_reached": None,
+        "R4_sink_line_reached": False,
+        "R5_sanitizer_triggered": True,
+        "target_vulnerability_triggered": True,
+        "hit_locations": [
+            {"kind": "source", "hit_count": 1},
+        ],
+    }
+    verified = {
+        "assertions": [
+            {"id": "root", "kind": "required", "at": "root_event", "protects": "sink_event"},
+            {"id": "sink", "kind": "observed", "at": "sink_event"},
+        ]
+    }
+    results = {
+        "all_verified": True,
+        "assertions": [
+            {"id": "root", "verified": True},
+            {"id": "sink", "verified": True},
+        ],
+    }
+
+    assert package_audit._gt_generation_reachability_gate(
+        report,
+        verified_assertions=verified,
+        assertion_results=results,
+    ) is True
+
+
 def test_package_audit_rejects_non_arvo_without_runtime_contract(tmp_path):
     errors = package_audit._runtime_contract_errors(tmp_path, "secbench_case")
 

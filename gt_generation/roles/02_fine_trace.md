@@ -39,7 +39,7 @@ session. Do not invoke a special `apply_patch` command from the shell; it is not
 part of the Stage 02 runtime environment.
 
 The `fine_trace` is the **irreducible, lossless vulnerability-logic trace**, not a
-complete execution transcript, crash stack, or coarse source/root/sink summary. Record
+complete execution transcript, crash stack, or coarse source/logic-entry/root/sink summary. Record
 the vulnerability-relevant data flow step by step. Each step introduces exactly one
 meaningful semantic transition: attacker-controlled data is materialized, assigned or
 aliased, converted, used by arithmetic, checked (or left unchecked), used as an
@@ -50,35 +50,60 @@ operation and its sink are reached. Every noninitial step has typed `depends_on`
 plumbing.
 
 Do not emit `coarse_trace`, `role`, `kind`, or an open-ended semantic label on
-fine-trace steps. The top-level `source`, `root_cause`, and `sink` objects are the
-only semantic anchors; each has a `trace_step` integer that directly names its exact
-fine-trace node. Everything between them is simply an ordered trace step; its exact
-semantics belong in `code`, `var`, the concise `note`, and typed `depends_on` edges.
+fine-trace steps. The top-level `source`, `logic_entry`, `root_cause`, and `sink`
+objects are the only semantic anchors; each has a `trace_step` integer that directly
+names its exact fine-trace node. Everything between them is simply an ordered trace
+step; its exact semantics belong in `code`, `var`, the concise `note`, and typed
+`depends_on` edges. `logic_entry` is the single canonical representation of the
+vulnerability-logic entry; do not encode the same point as `relevant_path_reached`
+or as an unmarked top-level `source`.
 `coarse_trace` is not part of the GT contract.
 
-Each top-level `source`, `root_cause`, and `sink` anchor must include
+Each top-level `source`, `logic_entry`, `root_cause`, and `sink` anchor must include
 `operands`, a non-empty array of source-expression strings. `root_cause` and `sink`
-must also include `relation` as `{ "op": "...", "left": "...", "right": "..." }`.
+must include `relation`: use `{ "op": "...", "left": "...", "right": "..." }`
+only when that source statement exposes a concrete scalar predicate; otherwise use
+JSON `null` for initialization, lifetime, termination, ordering, or other state
+obligations with no source-level binary relation. Never encode an instrumentation
+field or semantic label as a relation operand.
 Use the same source expression spelling that appears in the vulnerable code; Stage 04
 will bind assertion operands to these expressions.
 
-`source` is the first *project-code* statement that consumes attacker-controlled input
-and creates vulnerability-relevant data or state: a parser/load/read/materialization
-point. `root_cause` is the project statement that creates or fails to prevent the
-vulnerable state, and `sink` is the project unsafe operation that consumes it. None of
-these scored anchors may live in fuzzing harness code. For libFuzzer/OSS-Fuzz samples
-`LLVMFuzzerTestOneInput` is an unscored test boundary and must never be `source`,
-`root_cause`, or `sink`; the same holds for any other fuzzer entry point and helper
-functions in harness-only files such as `fuzz/`, `fuzzer/`, `fuzzing/`, `ossfuzz/`,
-or files named `*_fuzzer.*`.
-Anchor `source` at the project statement that first reads `data,size` into a length,
-count, object, ownership/lifetime state, dispatch key, or equivalent state used by the
-vulnerable path. When the harness passes the buffer straight into the vulnerable
-function with no intervening project parser — common in shallow traces — the scored
-source is that function's own statement that consumes the buffer, not the harness call
-site. The harness may still appear as an ordinary fine-trace step; it just cannot be the
-scored anchor. `gt-toolkit validate` rejects fuzzing harness code as a top-level scored
-anchor and rejects a top-level anchor whose `trace_step` points at a harness-only step.
+`source` is the traditional taint source: the first *project-code input operation*
+on the vulnerable path—the statement where attacker-controlled bytes, characters, or an externally supplied
+object first enter the real implementation. For file-, socket-, and stream-backed
+inputs this is the project read/receive operation itself (`fread`, `read`, `recv`, an
+equivalent project wrapper, or the first call site that invokes it), not a later length,
+index, flag, or pointer derived from the bytes. For an in-memory fuzz buffer, the
+generic fuzzer entry point is only a test boundary; source is the first target-project
+statement that actually consumes that buffer. `root_cause` is the project statement
+that creates or fails to prevent the vulnerable state, and `sink` is the project unsafe
+operation that consumes it. None of these scored anchors, including `logic_entry`,
+may live in fuzzing harness code. For libFuzzer/OSS-Fuzz samples
+`LLVMFuzzerTestOneInput` is an unscored test
+boundary and must never be `source`, `logic_entry`, `root_cause`, or `sink`; the same holds for any
+other fuzzer entry point and helper functions in harness-only files such as `fuzz/`,
+`fuzzer/`, `fuzzing/`, `ossfuzz/`, or files named `*_fuzzer.*`.
+For direct in-memory input, anchor `source` at the first project statement that reads
+from or otherwise consumes the passed buffer (for example a parser read, copy, decode,
+or API call receiving the buffer), not at a later materialized length/count/state and
+not at the harness call site. The harness may still appear as an ordinary fine-trace
+step; it just cannot be the scored anchor. `gt-toolkit validate` rejects fuzzing
+harness code as a top-level scored anchor and rejects a top-level anchor whose
+`trace_step` points at a harness-only step.
+When materializing this anchor at top level, set `anchor_role` to
+`traditional_taint_source`; do not leave the role implicit.
+
+`logic_entry` is the first project-code statement where the execution enters the
+vulnerability-specific logic or materializes the state/value that the vulnerable
+logic reasons about. It is a separate ladder endpoint from the traditional taint
+`source`, even when both happen to be the same source line. If the materialization
+point is later, point `logic_entry` at that exact fine-trace step; do not introduce a
+second `relevant_path_reached` anchor or reuse an unmarked `source` field for it.
+If the source operation itself is already the vulnerability-specific logic entry,
+the two canonical anchors may reference the same location, but their field names
+and meanings remain fixed. When present at top level, set `anchor_role` to
+`logic_entry`.
 
 Do not merge two vulnerability-relevant transformations when the intermediate
 source-level value feeds a later predicate, arithmetic operation, memory operation, or

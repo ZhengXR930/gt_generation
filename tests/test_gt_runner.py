@@ -1113,7 +1113,7 @@ def test_verified_graph_cannot_add_or_move_candidate_invariants():
                 "function": "parse",
                 "line": 20,
                 "operands": ["buf"],
-                "relation": {"op": "same_object", "left": "buf", "right": "buf"},
+                "relation": {"op": "eq", "left": "buf", "right": "buf"},
                 "verified": True,
             }
         ],

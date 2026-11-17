@@ -316,11 +316,6 @@ def validate_root_obligation_quality(
         op = str(relation.get("op") or "")
         left = str(relation.get("left") or "")
         right = str(relation.get("right") or "")
-        if op == "same_object":
-            errors.append(
-                f"root obligation {criterion_id!r} is an identity relation; "
-                "root_cause must be the missing safety predicate, not object identity"
-            )
         if op in {"eq", "ne"} and left and right and _norm_expr(left) == _norm_expr(right):
             errors.append(
                 f"root obligation {criterion_id!r} compares the same expression on "

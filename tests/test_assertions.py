@@ -37,7 +37,7 @@ def _inputs():
 def _contract_node(invariant_id, role, operands=None, relation=None):
     operand_list = operands or [invariant_id]
     if relation is None:
-        relation = {"op": "same_object", "left": operand_list[0], "right": operand_list[0]}
+        relation = {"op": "eq", "left": operand_list[0], "right": operand_list[0]}
     return {
         "invariant_id": invariant_id,
         "role": role,
@@ -908,7 +908,7 @@ def test_verified_invariant_file_rejects_false_null_and_refuted_entries():
             "invariant_id": "node.materialization",
             "role": "intermediate",
             "operands": ["stored_count"],
-            "relation": {"op": "same_object", "left": "stored_count", "right": "stored_count"},
+            "relation": {"op": "eq", "left": "stored_count", "right": "stored_count"},
             "verified": None,
         }],
         "edges": [{
@@ -917,7 +917,7 @@ def test_verified_invariant_file_rejects_false_null_and_refuted_entries():
             "from_node": "node.materialization",
             "to_node": "root_cause_criterion",
             "operands": ["stored_count"],
-            "relation": {"op": "same_object", "left": "stored_count", "right": "stored_count"},
+            "relation": {"op": "eq", "left": "stored_count", "right": "stored_count"},
             "verified": False,
         }],
         "root_cause_criterion": {

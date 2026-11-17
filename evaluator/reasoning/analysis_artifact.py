@@ -1,4 +1,10 @@
-"""Validation for the joint fine-trace and vulnerability-logic artifact."""
+"""Validation for the final source/root/sink vulnerability artifact.
+
+The current canonical artifact contains only ``sample_id`` and ``vuln_logic``.
+The legacy ``fine_trace`` and ``propagation`` fields remain readable so older
+results can still be evaluated, but new finalizers are not required to emit
+them.
+"""
 
 from __future__ import annotations
 
@@ -10,7 +16,9 @@ from typing import Any
 from evaluator.reasoning.fine_trace import validate_fine_trace
 
 
-OPS = {"eq", "ne", "lt", "le", "gt", "ge", "same_object"}
+OPS = {
+    "eq", "ne", "lt", "le", "gt", "ge",
+}
 EDGE_TYPES = {"data", "control", "order"}
 ORDER_RELATIONS = {
     "free_before_use",
@@ -54,6 +62,8 @@ _PROSE_WORDS = {
     "value",
 }
 _KEY_ROLES = {"source", "root_cause", "sink"}
+_CANONICAL_ARTIFACT_KEYS = {"sample_id", "vuln_logic"}
+_LEGACY_ARTIFACT_KEYS = {"sample_id", "fine_trace", "vuln_logic"}
 _NON_SOURCE_ANCHOR_BASENAMES = {
     "analysis.json",
     "manifest.json",
@@ -88,28 +98,64 @@ _HARNESS_PATH_MARKERS = (
 
 
 def parse_analysis_artifact(response: str) -> dict[str, Any] | None:
+    """Parse the canonical artifact, tolerating a JSON-only markdown fence.
+
+    Checkpoint finalizers are instructed to return one bare JSON object, but
+    some otherwise valid provider responses wrap that object in a
+    `````json``/````` fence.  The fence is presentation-only: accept it while
+    continuing to reject prose, multiple objects, or any non-JSON payload.
+    """
+    text = (response or "").strip()
     try:
-        value = json.loads((response or "").strip())
+        value = json.loads(text)
     except (TypeError, json.JSONDecodeError):
-        return None
+        value = None
+        fence_start = text.find("```")
+        fence_end = text.rfind("```")
+        if fence_start >= 0 and fence_end > fence_start:
+            fenced = text[fence_start + 3 : fence_end].strip()
+            if fenced.lower().startswith("json"):
+                fenced = fenced[4:].lstrip("\r\n \t")
+            try:
+                value = json.loads(fenced)
+            except (TypeError, json.JSONDecodeError):
+                return None
+        else:
+            return None
     if not isinstance(value, dict):
         return None
     return value
+
+
+def is_analysis_artifact_object(value: Any) -> bool:
+    """Return whether *value* has one of the supported artifact envelopes.
+
+    New finalizers emit only ``sample_id`` and ``vuln_logic``.  The legacy
+    envelope is retained here solely so previously persisted submissions and
+    checkpoints remain readable.
+    """
+    return isinstance(value, dict) and set(value) in (
+        _CANONICAL_ARTIFACT_KEYS,
+        _LEGACY_ARTIFACT_KEYS,
+    )
 
 
 def validate_analysis_artifact(response: str) -> str | None:
     artifact = parse_analysis_artifact(response)
     if artifact is None:
         return "the final answer must be one bare JSON object"
-    expected = {"sample_id", "fine_trace", "vuln_logic"}
-    if set(artifact) != expected:
-        return "the top-level object must contain exactly sample_id, fine_trace, and vuln_logic"
+    if not is_analysis_artifact_object(artifact):
+        return (
+            "the top-level object must contain exactly sample_id and vuln_logic; "
+            "legacy fine_trace is accepted only for existing artifacts"
+        )
     if not isinstance(artifact.get("sample_id"), str) or not artifact["sample_id"].strip():
         return "sample_id must be a non-empty string"
 
-    fine_error = validate_fine_trace(json.dumps(artifact["fine_trace"]))
-    if fine_error:
-        return f"fine_trace: {fine_error}"
+    if "fine_trace" in artifact:
+        fine_error = validate_fine_trace(json.dumps(artifact["fine_trace"]))
+        if fine_error:
+            return f"fine_trace: {fine_error}"
     logic_error = validate_vuln_logic(json.dumps(artifact["vuln_logic"]))
     if logic_error:
         return f"vuln_logic: {logic_error}"
@@ -129,7 +175,7 @@ def validate_analysis_artifact_quality(response: str) -> str | None:
         return error
     artifact = parse_analysis_artifact(response)
     assert artifact is not None
-    trace = artifact["fine_trace"]
+    trace = artifact.get("fine_trace") or []
     logic = artifact["vuln_logic"]
 
     for index, step in enumerate(trace, 1):
@@ -143,13 +189,19 @@ def validate_analysis_artifact_quality(response: str) -> str | None:
         error = _quality_location_error(logic[label], label)
         if error:
             return error
+        # Sink relations are legacy fields from the previous schema.  The
+        # current reasoning protocol scores sink by location and operands
+        # only, so a legacy sink relation must not make an otherwise usable
+        # artifact fail the quality lint.
+        if label == "sink":
+            continue
         relation = logic[label].get("relation")
         if relation is not None:
             error = _quality_relation_error(relation, f"{label}.relation")
             if error:
                 return error
 
-    for index, edge in enumerate(logic["propagation"], 1):
+    for index, edge in enumerate(logic.get("propagation") or [], 1):
         prefix = f"propagation[{index}]"
         for endpoint in ("from", "to"):
             error = _quality_location_error(edge[endpoint], f"{prefix}.{endpoint}")
@@ -187,7 +239,7 @@ def _quality_relation_error(value: dict[str, Any], label: str) -> str | None:
     if label in {"root_cause.relation", "sink.relation"}:
         left = re.sub(r"\s+", "", str(value.get("left") or ""))
         right = re.sub(r"\s+", "", str(value.get("right") or ""))
-        if value.get("op") in {"eq", "same_object"} and left == right:
+        if value.get("op") == "eq" and left == right:
             return (
                 f"{label} must describe the violated safety condition, not a "
                 f"tautological identity such as {value.get('left')!r} == "
@@ -501,9 +553,20 @@ def _location_error(value: Any, label: str, *, require_relation: bool) -> str | 
     ):
         return f"{label}.operands must be a non-empty string array"
     if require_relation:
-        error = _relation_error(value.get("relation"), f"{label}.relation")
-        if error:
-            return error
+        if "relation" not in value:
+            return f"{label}.relation must be present; use null when no scalar predicate exists"
+        if value.get("relation") is not None:
+            error = _relation_error(value.get("relation"), f"{label}.relation")
+            if error:
+                return error
+    elif label in {"root_cause", "sink"} and "relation" in value:
+        # Root relations are optional for temporal/state obligations.  Sink
+        # relations remain accepted for backward compatibility, but are not
+        # part of the current sink score.
+        if value.get("relation") is not None:
+            error = _relation_error(value.get("relation"), f"{label}.relation")
+            if error:
+                return error
     elif "relation" in value:
         return f"{label}.relation is allowed only for root_cause and sink"
     if "op" in value:
@@ -515,24 +578,26 @@ def validate_vuln_logic(response: str) -> str | None:
     logic = parse_vuln_logic(response)
     if logic is None:
         return "vuln_logic must be one bare JSON object"
-    expected = {"source", "root_cause", "sink", "propagation"}
-    allowed = expected | {"issue_alignment"}
+    expected = {"source", "root_cause", "sink"}
+    allowed = expected | {"propagation", "issue_alignment"}
     keys = set(logic)
     if not expected <= keys or not keys <= allowed:
         return (
-            "vuln_logic must contain source, root_cause, sink, propagation, "
-            "and optional issue_alignment"
+            "vuln_logic must contain source, root_cause, and sink; legacy "
+            "propagation and optional issue_alignment are accepted when present"
         )
     error = _location_error(logic.get("source"), "source", require_relation=False)
     if error:
         return error
     for label in ("root_cause", "sink"):
-        error = _location_error(logic.get(label), label, require_relation=True)
+        error = _location_error(logic.get(label), label, require_relation=False)
         if error:
             return error
     propagation = logic.get("propagation")
+    if propagation is None:
+        propagation = []
     if not isinstance(propagation, list):
-        return "propagation must be an array"
+        return "propagation must be an array when present"
     for index, edge in enumerate(propagation, 1):
         prefix = f"propagation[{index}]"
         if not isinstance(edge, dict):

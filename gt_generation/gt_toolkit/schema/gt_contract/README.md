@@ -9,8 +9,17 @@ metadata:
   generation requirement and should not be used for scoring.
 - Source expressions are carried by `operands`.
 - Semantic comparison is carried by `relation`.
-- `ground_truth.json` anchors are aligned so source, root cause, and sink all
-  have explicit source operands; root cause and sink also require a relation.
+- `ground_truth.json` uses one canonical `logic_entry` anchor for the
+  vulnerability-specific ladder endpoint. `source` is the traditional taint
+  source and is auxiliary to the ladder; root cause and sink remain separate
+  anchors. All anchors carry explicit source operands; source and logic entry
+  have no safety relation, while root cause and sink require a `relation` key
+  whose value may be `null`.
+- Temporal, initialization, lifetime, termination, and state-preservation
+  duties that do not have a scalar source predicate use `relation: null`.
+  Their source operands, locations, verified assertions, and invariant order
+  remain the evidence; no semantic operator or invented instrumentation field
+  is added merely to make the obligation look binary.
 - `verified_invariants.json` nodes and edges both require `relation`, making the
   invariant graph directly comparable with subject `vuln_logic` claims.
 

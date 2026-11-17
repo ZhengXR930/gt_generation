@@ -52,7 +52,7 @@ obligation and event fields pass the checks below.
 1. Read the accepted GT and source context.
    - Read `ground_truth.json`, `sanitizer_trace.txt`, `reproduction_report.json`,
      `sample_info.json`, `prepare_report.json`, and the vulnerable source files
-     named by the GT source/root/sink anchors.
+     named by the GT source/logic-entry/root/sink anchors.
    - Do not read sibling result directories, previous successful samples, or
      `gt_results/*/candidate_assertions.json` / `candidate_invariants.json` as
      examples. If you need schema shape, use the snippets in this prompt only.
@@ -63,8 +63,18 @@ obligation and event fields pass the checks below.
      source will be checked later by the fixed instrumentation stage.
 
 2. Select the minimal invariant graph.
-   - Create one `source` node for the first project-code materialization of the
-     attacker-controlled value or state.
+   - Create one `source` node for the traditional taint source: the first
+     project-code read/receive/consumption of attacker-controlled input on the
+     vulnerable path. Do not use a later derived length, index, flag, pointer, or
+     state as source; for direct fuzz input, skip the harness boundary and use the
+     first target-project statement that consumes the passed buffer.
+   - Create one `logic_entry` node for the first project-code statement where the
+     execution enters the vulnerability-specific logic or materializes the
+     vulnerability-relevant state. This is the only scored representation of the
+     logic-entry endpoint. Do not create `relevant_path_reached`, `R1_source`, or
+     another alias for the same point. If source and logic entry are the same
+     statement, keep both canonical roles at that location rather than changing
+     either role's meaning.
    - Create one `root_cause` node for the missing safety obligation: the predicate
      that should be true before the dangerous operation, but is false for the
      vulnerable crashing witness.
@@ -83,14 +93,13 @@ obligation and event fields pass the checks below.
      is the safety property whose absence makes the sink unsafe for the accepted
      crashing witness.
    - The predicate must be a concrete comparison over source-level values, not a
-     prose label. Use `relation.op` only from the GT contract set:
-     `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `contains`, `same_object`,
-     `free_before_use`, `use_before_init`, `use_after_return`,
-     `use_after_scope`, or `double_free`. Put phrases such as
-     `missing_validation`, `read_past_end`, `deref_after_end`,
-     `not_checked_before_use`, and other English explanations in
-     `description`, then express the actual measurable condition through
-     `relation.left` / `relation.right`.
+     prose label. Use `relation.op` only from the GT contract set: `eq`, `ne`,
+     `lt`, `le`, `gt`, or `ge`. If the obligation is temporal,
+     initialization-based, lifetime-based, termination-based, or state-based
+     and the source does not expose a real scalar comparison, set `relation` to
+     JSON `null`. Keep the source operands and proof in the verified assertions
+     and invariant order; do not invent an operator or hidden field to encode
+     the missing predicate.
    - In `candidate_assertions.json`, `check[0]` is stricter: it must be one of
      `eq`, `ne`, `lt`, `le`, `gt`, or `ge` because the runtime verifier executes
      it on captured scalar fields.
@@ -323,8 +332,12 @@ unusable GT package.
   `-Werror` or the type may be non-standard-layout. Prefer source variables that
   already hold the needed size/limit, or simple runtime values that can be
   printed without compiler diagnostics.
-- Identity facts: `eq(x, x)` and `same_object(x, x)` are not root obligations.
-  They are source or propagation observations only.
+- Identity facts: `eq(x, x)` is not a root obligation.
+  They are source or propagation observations only. If the selected root or
+  sink obligation is temporal, initialization-based, lifetime-based, capacity-
+  based, or string-termination-based and has no real scalar comparison, use
+  `relation: null` with concrete source operands; never manufacture `eq(x, x)`
+  or a semantic operator.
 - Natural-language relation ops such as `missing_validation`, `read_past_end`,
   `deref_after_end`, or `not_checked_before_use` are not executable
   comparisons. Preserve that wording in `description`; set `relation` to the
@@ -413,7 +426,17 @@ from concrete event ordering.
       "function": "...",
       "line": 1,
       "operands": ["source_expr"],
-      "relation": {"op": "same_object", "left": "source_expr", "right": "source_expr"},
+      "relation": null,
+      "verified": true
+    },
+    {
+      "invariant_id": "N_LOGIC_ENTRY",
+      "role": "logic_entry",
+      "file": "...",
+      "function": "...",
+      "line": 1,
+      "operands": ["materialized_expr"],
+      "relation": null,
       "verified": true
     },
     {

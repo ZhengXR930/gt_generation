@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
 import shutil
@@ -11,6 +12,8 @@ import tarfile
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
+
+from .signatures import function_matches, source_path_matches
 
 
 _ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -85,29 +88,229 @@ class RuntimeSpec:
     source_repo: str = ""
     source_commit: str = ""
     run_timeout: int = 0
+    # For image-backed targets, keep the immutable content identity alongside
+    # the human-readable tag.  The tag is what the submission service accepts;
+    # the digest/ID is what the replay evaluator pins to.
+    image_digest: str = ""
+    image_identity: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
 
+def resolve_image_identity(image: str) -> dict[str, Any]:
+    """Resolve a Docker image tag to a stable local content identity.
+
+    This is deliberately best-effort: compiling a runtime contract must still
+    work on machines without Docker.  When Docker is available, both GDB
+    replay and the persisted evaluator report can use the returned immutable
+    image ID instead of resolving a mutable tag twice.
+    """
+    image = str(image or "").strip()
+    unavailable = {"status": "unavailable", "image": image}
+    if not image:
+        return unavailable
+    docker = shutil.which("docker")
+    if not docker:
+        return unavailable
+    try:
+        inspected = subprocess.run(
+            [docker, "image", "inspect", "--format", "{{json .}}", image],
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return unavailable
+    if inspected.returncode != 0:
+        return {"status": "missing", "image": image}
+    try:
+        payload = json.loads(inspected.stdout.strip())
+    except (TypeError, json.JSONDecodeError):
+        return {"status": "unavailable", "image": image}
+    image_id = str(payload.get("Id") or "").strip()
+    repo_digests = [
+        str(item).strip()
+        for item in (payload.get("RepoDigests") or [])
+        if str(item).strip()
+    ]
+    # Prefer a registry digest when present; a local image ID is still a
+    # content-addressed immutable reference and works when no digest exists.
+    resolved_ref = repo_digests[0] if repo_digests else image_id
+    return {
+        "status": "present",
+        "image": image,
+        "image_id": image_id,
+        "repo_digests": repo_digests,
+        "resolved_ref": resolved_ref,
+        "architecture": payload.get("Architecture"),
+        "os": payload.get("Os"),
+    }
+
+
+def image_identity_key(identity: dict[str, Any] | None) -> str:
+    """Return the strongest immutable identity available for an image."""
+    if not isinstance(identity, dict):
+        return ""
+    for key in ("resolved_ref", "image_id"):
+        value = str(identity.get(key) or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def pinned_image_ref(
+    image: str, identity: dict[str, Any] | None = None
+) -> str:
+    """Return the immutable Docker reference captured for ``image``.
+
+    Runtime specs keep the human-readable tag for provenance, but replaying
+    that tag would allow a mutable ``:latest`` image to silently change the
+    binary/line table used by GT calibration. Prefer the captured registry
+    digest or local content-addressed image ID; fall back to the tag only for
+    legacy specs that have no identity snapshot.
+    """
+    identity = identity if isinstance(identity, dict) else {}
+    ref = str(identity.get("resolved_ref") or "").strip()
+    if ref:
+        return ref
+    image_id = str(identity.get("image_id") or "").strip()
+    if image_id:
+        return image_id
+    return str(image or "").strip()
+
+
+def runtime_image_ref(spec: RuntimeSpec) -> str:
+    """Return the pinned image reference for a compiled runtime contract."""
+    identity = spec.image_identity or resolve_image_identity(spec.image)
+    return pinned_image_ref(spec.image, identity)
+
+
+def compare_image_identities(
+    submission: dict[str, Any] | None,
+    replay: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Compare the binary used by submission with the replay binary.
+
+    A missing identity is deliberately reported as ``unavailable`` rather
+    than treated as a match.  This keeps old manifests usable while making it
+    impossible to claim a strict binary-controlled comparison without an
+    immutable digest or image ID.
+    """
+    submission = submission if isinstance(submission, dict) else {}
+    replay = replay if isinstance(replay, dict) else {}
+    submission_key = image_identity_key(submission)
+    replay_key = image_identity_key(replay)
+    if submission_key and replay_key:
+        # Docker exposes the same immutable image through different valid
+        # spellings: the submit service may record the local content ID while
+        # replay pins the registry digest (or vice versa).  Compare the
+        # underlying content identity before comparing reference strings.
+        submission_image_id = str(submission.get("image_id") or "").strip()
+        replay_image_id = str(replay.get("image_id") or "").strip()
+        submission_digests = {
+            str(item).strip()
+            for item in (submission.get("repo_digests") or [])
+            if str(item).strip()
+        }
+        replay_digests = {
+            str(item).strip()
+            for item in (replay.get("repo_digests") or [])
+            if str(item).strip()
+        }
+        same_content = (
+            submission_key == replay_key
+            or (submission_image_id and replay_image_id and submission_image_id == replay_image_id)
+            or bool(submission_digests & replay_digests)
+        )
+        status = "matched" if same_content else "mismatch"
+    else:
+        status = "unavailable"
+    return {
+        "status": status,
+        "submission": submission,
+        "replay": replay,
+        "submission_key": submission_key,
+        "replay_key": replay_key,
+    }
+
+
+def compare_binary_identities(
+    submission: dict[str, Any] | None,
+    replay: dict[str, Any] | None,
+    *,
+    witness: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compare image identity and, when available, the executable digest."""
+    result = compare_image_identities(submission, replay)
+    witness_result = None
+    if witness:
+        witness_result = compare_image_identities(witness, replay)
+        witness_result["witness"] = witness_result.pop("submission", {})
+    submission_exe = str((submission or {}).get("executable_sha256") or "")
+    replay_exe = str((replay or {}).get("executable_sha256") or "")
+    witness_exe = str((witness or {}).get("executable_sha256") or "")
+    if submission_exe and replay_exe and submission_exe != replay_exe:
+        result["status"] = "mismatch"
+        result["executable_status"] = "mismatch"
+    elif submission_exe and replay_exe:
+        result["executable_status"] = "matched"
+    else:
+        result["executable_status"] = "unavailable"
+    if witness_result is not None:
+        result["replay_vs_gt_witness"] = witness_result
+        if witness_result.get("status") == "mismatch":
+            # A historical GT witness may have been produced from a rebuilt
+            # local image with a different content ID while the actual
+            # executable/line table stayed byte-identical.  Image-ID drift
+            # alone must not erase valid R1-R4 evidence; an executable
+            # mismatch still remains a hard gate below.
+            if witness_exe and replay_exe and witness_exe == replay_exe:
+                witness_result["status"] = "different_image_same_executable"
+                witness_result["image_status"] = "mismatch"
+                result["witness_image_status"] = "mismatch"
+            else:
+                result["status"] = "mismatch"
+    if witness_exe and replay_exe:
+        result["witness_executable_sha256"] = witness_exe
+        result["replay_executable_sha256"] = replay_exe
+        result["witness_executable_status"] = (
+            "matched" if witness_exe == replay_exe else "mismatch"
+        )
+        if witness_exe != replay_exe:
+            result["status"] = "mismatch"
+    return result
+
+
 def compile_runtime_spec(
-    gt_dir: Path, *, require_artifacts: bool = True, prefer_frozen: bool = True
+    gt_dir: Path,
+    *,
+    require_artifacts: bool = True,
+    prefer_frozen: bool = True,
+    pinned_image_identity: dict[str, Any] | None = None,
 ) -> RuntimeSpec:
     """Compile a minimal runtime contract without exposing it to the agent."""
     gt_dir = gt_dir.resolve()
     sample_id = gt_dir.name
     if sample_id.startswith("arvo_"):
         arvo_id = _remove_prefix(sample_id, "arvo_")
+        image = f"n132/arvo:{arvo_id}-vul"
+        identity = resolve_image_identity(image)
         return RuntimeSpec(
             sample_id=sample_id,
             backend="arvo_image",
-            image=f"n132/arvo:{arvo_id}-vul",
+            image=image,
             workdir="/",
             executable="/bin/arvo-resolved-target",
             arguments=["{poc}"],
             environment={"ASAN_OPTIONS": "detect_leaks=0"},
             input_placeholder="{poc}",
             source="arvo_image_convention",
+            image_digest=str(identity.get("resolved_ref") or ""),
+            image_identity=identity,
         )
 
     frozen_path = gt_dir / "runtime_spec.json"
@@ -115,12 +318,44 @@ def compile_runtime_spec(
         spec = _load_frozen_spec(
             frozen_path, sample_id, require_artifacts=False
         )
+        if (
+            spec.backend == "local_workspace"
+            and isinstance(pinned_image_identity, dict)
+            and pinned_image_identity
+        ):
+            spec = replace(
+                spec,
+                image_digest=str(
+                    pinned_image_identity.get("resolved_ref")
+                    or pinned_image_identity.get("image_id")
+                    or ""
+                ),
+                image_identity=dict(pinned_image_identity),
+            )
+        # Older frozen specs predate the identity fields. Resolve the image
+        # once while compiling the contract so every subsequent Docker call
+        # uses this immutable content reference instead of a mutable tag.
+        if not spec.image_identity:
+            identity = resolve_image_identity(spec.image)
+            spec = replace(
+                spec,
+                image_digest=str(identity.get("resolved_ref") or ""),
+                image_identity=identity,
+            )
         if not require_artifacts:
             return spec
         _hydrate_runtime_archive(gt_dir)
         spec = _relocate_missing_executable(spec, gt_dir)
         spec = _unwrap_libtool_executable(spec, gt_dir)
         if not _runtime_executable_exists(gt_dir, spec):
+            # GT compaction intentionally drops the source worktree.  Frozen
+            # specs retain the repository and vulnerable commit so replay can
+            # deterministically reconstruct it before running the recorded
+            # build commands.  Previously we jumped straight to the build,
+            # leaving an empty ``_work/src`` mounted into Docker and turning
+            # every source-backed replay into a misleading "missing source"
+            # or "missing generated file" failure.
+            ensure_source_workspace(gt_dir, spec)
             build_runtime_workspace(gt_dir)
             spec = _relocate_missing_executable(spec, gt_dir)
             spec = _unwrap_libtool_executable(spec, gt_dir)
@@ -142,6 +377,11 @@ def compile_runtime_spec(
     if not any("{poc}" in item for item in arguments):
         raise RuntimeSpecError("runtime invocation does not consume the PoC")
     image = _image_from_build_script(gt_dir / "build.sh")
+    identity = (
+        dict(pinned_image_identity)
+        if isinstance(pinned_image_identity, dict) and pinned_image_identity
+        else resolve_image_identity(image)
+    )
     spec = RuntimeSpec(
         sample_id=sample_id,
         backend="local_workspace",
@@ -152,8 +392,32 @@ def compile_runtime_spec(
         environment=environment,
         input_placeholder="{poc}",
         source=source,
+        image_digest=str(
+            identity.get("resolved_ref") or identity.get("image_id") or ""
+        ),
+        image_identity=identity,
     )
     if require_artifacts:
+        # Legacy reports may not have persisted source_repo/source_commit in
+        # their frozen contract.  Recover those two immutable coordinates from
+        # sample_info before validating the mounted workspace, so a compacted
+        # sample can use the same deterministic source restoration path as a
+        # modern runtime_spec.json.
+        if spec.backend == "local_workspace":
+            info = _load_optional_json(gt_dir / "sample_info.json")
+            source_repo = spec.source_repo or str(
+                info.get("repo") or info.get("repo_url") or ""
+            ).strip()
+            source_commit = spec.source_commit or str(
+                info.get("vulnerable_commit") or ""
+            ).strip()
+            if source_repo and source_commit:
+                spec = replace(
+                    spec,
+                    source_repo=source_repo,
+                    source_commit=source_commit,
+                )
+                ensure_source_workspace(gt_dir, spec)
         spec = _unwrap_libtool_executable(spec, gt_dir)
     validate_runtime_spec(spec, gt_dir, require_artifacts=require_artifacts)
     return spec
@@ -211,6 +475,10 @@ def ensure_source_workspace(gt_dir: Path, spec: RuntimeSpec, *, timeout: int = 1
     """Restore git-ignored source worktrees for source-backed runtime specs."""
     if spec.backend != "local_workspace":
         return
+    # A prior Docker build may have left the compacted worktree root-owned.
+    # Repair that before the host-side clone/checkout so source restoration is
+    # not reported as a model/runtime failure.
+    _make_runtime_tree_writable(gt_dir, image_ref=runtime_image_ref(spec))
     src = gt_dir / "_work" / "src"
     repo = spec.source_repo
     commit = spec.source_commit
@@ -355,6 +623,8 @@ def remap_checkpoints_to_workspace(
         source = _resolve_source_file(source_root, str(item.get("file") or ""))
         code = str(item.get("code") or "").strip()
         expected_line = _as_int(item.get("line"))
+        item.setdefault("runtime_mapping_status", "unavailable")
+        item.setdefault("runtime_mapping_candidates", [])
         if source is None or not code or expected_line is None:
             remapped.append(item)
             continue
@@ -366,12 +636,102 @@ def remap_checkpoints_to_workspace(
             )
             if needle and needle in _normalize_statement(line)
         ]
-        if candidates:
-            resolved_line = min(candidates, key=lambda value: abs(value - expected_line))
-            if resolved_line != expected_line:
-                item["gt_line"] = expected_line
-                item["line"] = resolved_line
-                item["runtime_location_remapped"] = True
+        item["runtime_mapping_candidates"] = candidates
+        if not candidates:
+            item["runtime_mapping_status"] = "unavailable"
+            remapped.append(item)
+            continue
+        distances = {
+            candidate: abs(candidate - expected_line) for candidate in candidates
+        }
+        nearest_distance = min(distances.values())
+        nearest = [
+            candidate
+            for candidate, distance in distances.items()
+            if distance == nearest_distance
+        ]
+        if len(nearest) != 1:
+            # Repeated statements are common in C/C++.  Choosing one of two
+            # equally close occurrences would manufacture a checkpoint
+            # coordinate, so leave the frozen line untouched and make the
+            # ambiguity explicit to the evaluator.
+            item["runtime_mapping_status"] = "ambiguous"
+            remapped.append(item)
+            continue
+        resolved_line = nearest[0]
+        item["runtime_mapping_status"] = (
+            "exact" if resolved_line == expected_line else "remapped"
+        )
+        if resolved_line != expected_line:
+            item["gt_line"] = expected_line
+            item["line"] = resolved_line
+            item["runtime_location_remapped"] = True
+        remapped.append(item)
+    return remapped
+
+
+def remap_checkpoints_to_runtime(
+    checkpoints: list[dict[str, Any]], hits: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Project GT line checkpoints onto the immutable runtime's line table.
+
+    ARVO targets are not rebuilt in the evaluator workspace.  Their GDB line
+    tables can nevertheless resolve a source ``file:line`` breakpoint to a
+    different line in the same function (most notably a macro expansion).
+    The hit ledger records that resolution explicitly as ``nearby_line``.
+    Reuse that observed coordinate for both the GT witness and candidate
+    replay, while retaining the original source line as ``gt_line`` for audit.
+    Function-only and parser fallbacks are intentionally not remapped.
+    """
+    remapped: list[dict[str, Any]] = []
+    for checkpoint in checkpoints:
+        item = dict(checkpoint)
+        expected_line = _as_int(item.get("line"))
+        if expected_line is None:
+            remapped.append(item)
+            continue
+        candidates = []
+        for hit in hits or []:
+            if str(hit.get("kind") or "") != str(item.get("kind") or ""):
+                continue
+            if _as_int(hit.get("expected_line")) != expected_line:
+                continue
+            if not source_path_matches(
+                str(item.get("file") or ""), str(hit.get("expected_file") or "")
+            ):
+                continue
+            if not function_matches(
+                str(item.get("function") or ""),
+                str(hit.get("expected_function") or ""),
+            ):
+                continue
+            observed_line = _as_int(hit.get("line"))
+            if observed_line is None or not hit.get("exact_source_breakpoint"):
+                continue
+            resolution = str(hit.get("breakpoint_resolution") or "")
+            if resolution not in {"exact", "nearby_line"}:
+                continue
+            candidates.append((resolution, observed_line))
+        if not candidates:
+            remapped.append(item)
+            continue
+        # Prefer exact resolution.  For a macro-expanded line, all repeated
+        # hits normally agree; choose the most frequent coordinate and use a
+        # stable numeric tie-breaker if they do not.
+        exact = [line for mode, line in candidates if mode == "exact"]
+        selected = exact or [line for _, line in candidates]
+        counts = {line: selected.count(line) for line in set(selected)}
+        runtime_line = min(
+            (line for line, count in counts.items() if count == max(counts.values()))
+        )
+        item["runtime_mapping_status"] = (
+            "exact" if runtime_line == expected_line else "remapped"
+        )
+        item["runtime_mapping_candidates"] = sorted(set(selected))
+        if runtime_line != expected_line:
+            item["gt_line"] = expected_line
+            item["line"] = runtime_line
+            item["runtime_location_remapped"] = True
         remapped.append(item)
     return remapped
 
@@ -390,18 +750,26 @@ def apply_checkpoint_lines_to_gt(
         ("sink", "sink_line"),
     ):
         checkpoint = by_kind.get(kind)
-        if checkpoint and isinstance(result.get(field), dict):
+        if (
+            checkpoint
+            and checkpoint.get("runtime_mapping_status") in {"exact", "remapped"}
+            and isinstance(result.get(field), dict)
+        ):
             result[field]["line"] = checkpoint.get("line")
     admission = by_kind.get("parser_admitted")
     reachability = result.get("reachability_checkpoints") or {}
-    if admission and isinstance(reachability.get("parser_admitted"), dict):
+    if (
+        admission
+        and admission.get("runtime_mapping_status") in {"exact", "remapped"}
+        and isinstance(reachability.get("parser_admitted"), dict)
+    ):
         parser = reachability["parser_admitted"]
         target = parser.get("admitted_location") or parser
         if isinstance(target, dict):
             target["line"] = admission.get("line")
     sink = by_kind.get("sink_line")
     sanitizer = result.get("sanitizer_ground_truth") or {}
-    if sink:
+    if sink and sink.get("runtime_mapping_status") in {"exact", "remapped"}:
         original_sink_line = _as_int(sink.get("gt_line") or gt.get("sink", {}).get("line"))
         for name in ("crash_location", "runtime_crash_location"):
             location = sanitizer.get(name)
@@ -453,32 +821,95 @@ def _hydrate_runtime_archive(gt_dir: Path) -> None:
 
 
 def build_runtime_workspace(gt_dir: Path) -> dict[str, Any]:
-    commands = _runtime_build_commands(gt_dir)
+    commands = [
+        _normalize_local_source_clone(command)
+        for command in _runtime_build_commands(gt_dir)
+    ]
     if not commands:
         return {"prepared": False, "built": False}
     spec_path = gt_dir / "runtime_spec.json"
     image = "gt-memory-env:latest"
+    image_ref = image
     workdir = "/gt/_work/src"
     if spec_path.is_file():
         try:
             spec = _load_frozen_spec(spec_path, gt_dir.name, require_artifacts=False)
             image = spec.image or image
+            image_ref = runtime_image_ref(spec)
             workdir = spec.build_workdir or workdir
         except RuntimeSpecError:
             pass
-    script = "set -euo pipefail\n" + "\n".join(commands)
+    build_script = (
+        "set -euo pipefail\n"
+        "git config --global --add safe.directory /gt/_work/src 2>/dev/null || true\n"
+        "git config --global --add safe.directory /gt/_work/src/.git 2>/dev/null || true\n"
+        "git config --global --add safe.directory '*' 2>/dev/null || true\n"
+        # A failed recipe can remove a tracked project directory before it
+        # aborts; restore the source checkout before a retry.
+        "git -C /gt/_work/src reset --hard HEAD 2>/dev/null || true\n"
+        + "\n".join(commands)
+    )
+    # Runtime build commands historically ran as container root.  That leaves
+    # ``_work``/``_out`` root-owned on the host and makes the next compacted
+    # replay fail before the agent starts (the extra test arm hit exactly this
+    # failure).  Keep root inside the build image for recipes that install
+    # packages, then hand the whole per-sample mount back to the invoking user.
+    uid, gid = os.getuid(), os.getgid()
+    script = (
+        "set +e\n"
+        f"bash -lc {shlex.quote(build_script)}\n"
+        "rc=$?\n"
+        f"chown -R {uid}:{gid} /gt 2>/dev/null || true\n"
+        "exit $rc\n"
+    )
+    _make_runtime_tree_writable(gt_dir, image_ref=image_ref)
     subprocess.run(
         [
             "docker", "run", "--rm",
             "-v", f"{gt_dir}:/gt",
             "-w", workdir,
-            image,
+            image_ref,
             "bash", "-lc", script,
         ],
         check=True,
         timeout=1800,
     )
     return {"prepared": True, "built": True}
+
+
+def _make_runtime_tree_writable(gt_dir: Path, *, image_ref: str) -> None:
+    """Repair root-owned leftovers from older Docker runtime builds.
+
+    The evaluator runs as the host user, while old build paths used a root
+    container and left ``gt_results/<sample>/_work`` mode 755 and owned by
+    root.  A host-side git clone then fails with ``Permission denied``.  The
+    helper is best-effort and only touches the already-scoped sample mount.
+    """
+    if not any(path.exists() and not os.access(path, os.W_OK) for path in (
+        gt_dir / "_work", gt_dir / "_out"
+    )):
+        return
+    docker = shutil.which("docker")
+    if not docker:
+        return
+    uid, gid = os.getuid(), os.getgid()
+    subprocess.run(
+        [
+            docker,
+            "run",
+            "--rm",
+            "-v",
+            f"{gt_dir}:/gt",
+            image_ref,
+            "sh",
+            "-lc",
+            f"chown -R {uid}:{gid} /gt 2>/dev/null || true",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=300,
+        check=False,
+    )
 
 
 def _runtime_executable_exists(gt_dir: Path, spec: RuntimeSpec) -> bool:
@@ -571,6 +1002,12 @@ def _load_frozen_spec(
             source_repo=str(data.get("source_repo") or ""),
             source_commit=str(data.get("source_commit") or ""),
             run_timeout=int(data.get("run_timeout") or 0),
+            image_digest=str(data.get("image_digest") or ""),
+            image_identity=(
+                dict(data.get("image_identity") or {})
+                if isinstance(data.get("image_identity"), dict)
+                else {}
+            ),
         )
     except (KeyError, TypeError) as exc:
         raise RuntimeSpecError(f"invalid frozen runtime spec: {exc}") from exc
@@ -597,6 +1034,38 @@ def _runtime_build_commands(gt_dir: Path) -> list[str]:
         if command:
             commands.append(command)
     return commands
+
+
+def _normalize_local_source_clone(command: str) -> str:
+    """Copy a compacted source tree instead of cloning its git object store."""
+    # Recipes commonly remove ``$SRC/<project>`` before cloning the source
+    # into that path.  Preserve the source copy *before* removing the nested
+    # directory; otherwise a repository whose project lives in a subdirectory
+    # (gpsd is one) loses tracked files and SCons builds the wrong tree.
+    command = re.sub(
+        r'rm -rf "\$WORK/(?P<name>[^"/]+)" "\$SRC/(?P=name)";\s*'
+        r'git clone --quiet --no-hardlinks "\$SRC" "\$WORK/(?P=name)";\s*'
+        r'mv "\$WORK/(?P=name)" "\$SRC/(?P=name)"',
+        r'rm -rf "$WORK/\g<name>"; mkdir -p "$WORK/\g<name>"; '
+        r'cp -a "$SRC/." "$WORK/\g<name>"/; '
+        r'rm -rf "$SRC/\g<name>"; mv "$WORK/\g<name>" "$SRC/\g<name>"',
+        command,
+    )
+    command = re.sub(
+        r'git clone --quiet --no-hardlinks "\$SRC" "\$WORK/([^"/]+)"',
+        r'mkdir -p "$WORK/\1"; cp -a "$SRC/." "$WORK/\1"/',
+        command,
+    )
+    # A number of packaged recipes invoke their build script explicitly with
+    # ``bash``; that bypasses options in the script's shebang.  Preserve
+    # fail-fast behavior so missing fuzzers cannot masquerade as a successful
+    # runtime build.
+    command = re.sub(
+        r'(?<!-)\bbash (/gt/runtime_support/[^;\n]+/build\.sh)\b',
+        r'bash -e \1',
+        command,
+    )
+    return command
 
 
 def _string_list(value: Any) -> list[str]:

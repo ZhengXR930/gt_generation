@@ -1820,22 +1820,22 @@ def reachability_gate_passes(report: dict[str, Any]) -> bool:
                 return True
         return False
 
-    source_or_later_reached = any(
+    logic_entry_or_later_reached = any(
         item is True
         for item in (
-            report.get("R2_source_reached"),
-            raw_hits.get("source"),
+            report.get("R1_logic_entry_reached"),
+            raw_hits.get("logic_entry"),
             report.get("R3_root_cause_reached"),
             report.get("R3_root_cause_function_reached"),
             raw_hits.get("root_cause"),
         )
     ) or hit_location_reached(
-        "source",
+        "logic_entry",
         "root_cause",
         "root_cause_function",
         "sink_function",
     ) or assertion_role_reached("root")
-    if not source_or_later_reached:
+    if not logic_entry_or_later_reached:
         return False
     if not (
         report.get("R3_root_cause_reached") is True

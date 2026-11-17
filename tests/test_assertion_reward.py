@@ -36,7 +36,7 @@ def _spec() -> AssertionRewardSpec:
                 "kind": "transition",
                 "from": {"file": "foo.c", "function": "parse", "line": 2},
                 "at": {"file": "foo.c", "function": "decode", "line": 5},
-                "check": {"op": "same_object", "left": "buffer", "right": "buffer"},
+                "check": {"op": "eq", "left": "buffer", "right": "buffer"},
             },
         ],
     })

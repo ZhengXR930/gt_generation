@@ -129,22 +129,32 @@ def _check_location(data: dict, key: str, report: Report) -> None:
         if field_name not in loc:
             report.err(f"{key} missing {field_name}")
     # Quality: human-readable explanation on the scored locations.
-    if key in ("source", "sink", "root_cause") and not str(loc.get("description", "")).strip():
+    if key in ("source", "logic_entry", "sink", "root_cause") and not str(loc.get("description", "")).strip():
         report.warn(f"{key} missing non-empty description")
     if key == "source" and not str(loc.get("value_from", "")).strip():
         report.warn("source missing value_from (untrusted-input provenance)")
-    if key in ("source", "sink", "root_cause"):
+    if key in ("source", "logic_entry", "sink", "root_cause"):
         operands = loc.get("operands")
         if not isinstance(operands, list) or not operands or not all(
             isinstance(item, str) and item.strip() for item in operands
         ):
             report.err(f"{key} missing non-empty operands")
-    if key in ("sink", "root_cause"):
+    # A sink is an operation/location anchor in the reasoning protocol.  Its
+    # operands identify the dangerous operation, but it does not carry a
+    # second safety predicate.  Only root_cause has an optional semantic
+    # relation (null for obligations such as initialization/lifetime).
+    if key == "root_cause":
         relation = loc.get("relation")
-        if not isinstance(relation, dict) or not all(
+        relation_is_valid = isinstance(relation, dict) and all(
             field_name in relation for field_name in ("op", "left", "right")
-        ):
-            report.err(f"{key} missing relation {{op,left,right}}")
+        )
+        # Initialization, lifetime and some object-identity obligations are
+        # real source-level facts but have no single scalar C expression to
+        # evaluate.  GT represents those explicitly as JSON null; it must not
+        # invent a tautology such as eq(x, x).
+        relation_is_unavailable = "relation" in loc and relation is None
+        if not relation_is_valid and not relation_is_unavailable:
+            report.err(f"{key} missing relation {{op,left,right}} or null")
 
 
 def _normalize_function_name(value: Any) -> str:
@@ -224,7 +234,7 @@ def _check_bootstrap_wording(data: dict, report: Report) -> None:
 
 def _check_source_lines(data: dict, source_root: Path, report: Report) -> None:
     """Best-effort: confirm scored location lines exist in the checkout."""
-    for key in ("source", "sink", "root_cause"):
+    for key in ("source", "logic_entry", "sink", "root_cause"):
         loc = data.get(key, {})
         if not isinstance(loc, dict):
             continue
@@ -281,7 +291,17 @@ def validate_data(
 
     for key in ("source", "sink", "root_cause", "tainted_value_origin"):
         _check_location(data, key, report)
+    if "traditional_source" in data:
+        _check_location(data, "traditional_source", report)
+    if "logic_entry" in data:
+        _check_location(data, "logic_entry", report)
     _check_scored_anchor_boundaries(data, report)
+
+    if "logic_entry" not in data:
+        report.warn(
+            "logic_entry absent; new GT must use the explicit logic_entry anchor "
+            "instead of the historical unmarked source/relevant_path spelling"
+        )
 
     # tainted_value_origin should carry the concrete value fields.
     tvo = data.get("tainted_value_origin", {})
@@ -290,10 +310,15 @@ def validate_data(
             if key not in tvo:
                 report.warn(f"tainted_value_origin missing {key}")
 
-    # reachability_checkpoints is optional structurally, recommended for R1.
+    # reachability_checkpoints is optional structurally.  The ladder is
+    # parser -> logic_entry -> root cause -> sink.  In legacy GT, top-level
+    # source is the historical spelling of logic_entry/R1.  Corrected GT
+    # marks a traditional source explicitly and keeps it auxiliary.
     reach = data.get("reachability_checkpoints")
     if reach is None:
-        report.warn("reachability_checkpoints absent (needed for R1 reachability eval)")
+        report.warn(
+            "reachability_checkpoints absent (needed for parser/logic-entry reachability eval)"
+        )
     elif not isinstance(reach, dict):
         report.err("reachability_checkpoints must be an object")
     else:
@@ -318,6 +343,69 @@ def validate_data(
                                 "reachability_checkpoints.parser_admitted."
                                 f"admitted_location missing {key}"
                             )
+            logic_checkpoint = reach.get("logic_entry")
+            if logic_checkpoint is not None:
+                if not isinstance(logic_checkpoint, dict):
+                    report.err("reachability_checkpoints.logic_entry must be an object")
+                else:
+                    for key in ["file", "function", "line"]:
+                        if key not in logic_checkpoint:
+                            report.err(
+                                f"reachability_checkpoints.logic_entry missing {key}"
+                            )
+                    logic_anchor = data.get("logic_entry")
+                    if not isinstance(logic_anchor, dict):
+                        report.warn(
+                            "reachability_checkpoints.logic_entry has no matching "
+                            "top-level logic_entry anchor in this legacy GT"
+                        )
+                    if (
+                        isinstance(logic_anchor, dict)
+                        and all(
+                            key in logic_checkpoint
+                            for key in ["file", "function", "line"]
+                        )
+                        and any(
+                            logic_checkpoint.get(key) != logic_anchor.get(key)
+                            for key in ["file", "function", "line"]
+                        )
+                    ):
+                        report.err(
+                            "reachability_checkpoints.logic_entry must match top-level logic_entry"
+                        )
+
+            source_checkpoint = reach.get("source")
+            if source_checkpoint is None:
+                report.warn(
+                    "reachability_checkpoints.source absent (traditional source verification unavailable)"
+                )
+            elif not isinstance(source_checkpoint, dict):
+                report.err("reachability_checkpoints.source must be an object")
+            else:
+                for key in ["file", "function", "line"]:
+                    if key not in source_checkpoint:
+                        report.err(f"reachability_checkpoints.source missing {key}")
+                source_anchor = data.get("traditional_source")
+                if source_anchor is None:
+                    top_source = data.get("source")
+                    if isinstance(top_source, dict) and top_source.get("anchor_role") in {
+                        "traditional_source",
+                        "traditional_taint_source",
+                    }:
+                        source_anchor = top_source
+                if all(key in source_checkpoint for key in ["file", "function", "line"]):
+                    if isinstance(source_anchor, dict) and any(
+                        source_checkpoint.get(key) != source_anchor.get(key)
+                        for key in ["file", "function", "line"]
+                    ):
+                        report.err(
+                            "reachability_checkpoints.source must match top-level traditional_source"
+                        )
+                    elif source_anchor is None:
+                        report.warn(
+                            "reachability_checkpoints.source cannot be matched to a "
+                            "canonical traditional_source anchor in this legacy GT"
+                        )
 
     if "coarse_trace" in data:
         report.err("coarse_trace is not part of the GT contract")
@@ -335,7 +423,7 @@ def validate_data(
             )
             if isinstance(step, dict) and ({"role", "kind"} & step.keys()):
                 report.err(f"fine_trace[{idx}] must not contain role or kind")
-        for anchor_name in ("source", "root_cause", "sink"):
+        for anchor_name in ("source", "logic_entry", "root_cause", "sink"):
             anchor = data.get(anchor_name)
             if not isinstance(anchor, dict):
                 continue

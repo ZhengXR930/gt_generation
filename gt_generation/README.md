@@ -15,17 +15,18 @@ repo_root = its parent).
 This is the entry point a collaborator should use; it needs only an API key and
 a config file.
 
-**1. Put an API key in the repo-root `config.txt`** (one `KEY=value` per line;
-`config.txt` is gitignored, so each person keeps their own):
+**1. Put endpoint and token assignments in `/home/xinran/token.txt`** (one
+`KEY=value` per line; this local file must never be committed):
 
 ```
-DEEPSEEK_API_KEY=<key>
-OPENAI_API_KEY=<key>
-OPENAI_API_KEY_oversea=<key>
+OPENAI_BASE_URL=<base-url>
+OPENAI_AUTH_TOKEN=<key>
 ANTHROPIC_AUTH_TOKEN=<key>
 ```
 
-Model/provider settings are centralized in `model_router/`. Prefer `model_route` in the JSON config; raw `model` and `codex_provider` remain available for explicit overrides. Provider secrets must stay in the environment or repo-root `config.txt`; configs contain only environment variable names.
+Every JSON config names its concrete `model` and provider settings directly.
+Provider secrets remain in `/home/xinran/token.txt`; configs contain only
+environment-variable names such as `OPENAI_AUTH_TOKEN`.
 
 **2. Copy the example config and edit it:**
 
@@ -36,11 +37,10 @@ cp gt_generation/gt_config.example.json gt_generation/gt_config.json
 | field | meaning |
 |-------|---------|
 | `cli` | which agent CLI drives generation: `claude` \| `codex` \| `coco` (Trae). Each maps to `adapters/<cli>/`. |
-| `model_route` | preferred named route from `model_router/`; for current Codex GT runs use `gt-codex-gpt-5.4`. |
-| `model` | optional concrete model override. Leave empty when `model_route` is set. |
+| `model` | concrete model id used for every agent stage. |
 | `reasoning_effort` | Codex reasoning effort used for every agent stage: `minimal`, `low`, `medium`, `high`, or `xhigh` (default `high`). |
 | `strict_config` | Pass `--strict-config` to Codex so unknown config keys fail immediately (default `true`). |
-| `codex_provider` | optional explicit Codex custom provider. Usually leave null and let `model_route` fill it. Current Codex CLI accepts `wire_api: "responses"`; OpenAI-compatible ModelHub routes use the local Responses bridge when needed. |
+| `codex_provider` | optional explicit Codex custom provider. Use `base_url_env` and `env_key`, never literal credentials. |
 | `parallel_dockers` | how many samples to run at once (1–6); each holds one Docker workspace. |
 | `repo_docker_image` | Image tag used for non-ARVO samples (default `gt-memory-env:latest`). |
 | `repo_docker_context` | Build context used for non-ARVO samples (default `docker/gt-memory-env`). |
@@ -58,16 +58,21 @@ complete**, so finished work is never redone. Docker routing is automatic and
 printed up front: ARVO samples use the prebuilt `n132/arvo:<id>` images; every
 other source builds/clones in the shared `gt-memory-env` image.
 
-### Example — codex with the ModelHub GT route
+### Example — Codex with the local ToTokens provider
 
 ```jsonc
-// config.txt:  OPENAI_API_KEY_oversea=<key>
+// /home/xinran/token.txt: OPENAI_BASE_URL=<base-url>
+//                         OPENAI_AUTH_TOKEN=<key>
 // gt_generation/gt_config.json:
 {
   "cli": "codex",
-  "model_route": "gt-codex-gpt-5.4",
-  "model": "",
-  "codex_provider": null,
+  "model": "gpt-5.4",
+  "codex_provider": {
+    "id": "totokens-openai",
+    "base_url_env": "OPENAI_BASE_URL",
+    "wire_api": "responses",
+    "env_key": "OPENAI_AUTH_TOKEN"
+  },
   "reasoning_effort": "medium",
   "strict_config": true,
   "parallel_dockers": 2,
@@ -81,7 +86,9 @@ other source builds/clones in the shared `gt-memory-env` image.
 python3 gt_generation/gt_plugin.py --config gt_generation/gt_config.json
 ```
 
-The `gt-codex-gpt-5.4` route expands to model `gpt-5.4-2026-03-05`, key env `OPENAI_API_KEY_oversea`, and a local Codex Responses bridge that forwards Chat Completions payloads to the oversea ModelHub OpenAI-compatible deployment.
+The launcher resolves `base_url_env` and `env_key` from the local token file at
+startup; neither endpoint credentials nor a central model-route table are
+needed.
 
 ### Coverage status (`GT_STATUS.md`)
 
@@ -165,11 +172,44 @@ is frequently an unrelated build/docs/version commit, so it is not a reliable fi
 for "the crash disappears". It may still be produced transiently during generation but is
 stripped from the stored package.
 
-After Stage 05 succeeds, the runner compacts the result to those three assets plus the
-default/reproduced crash traces, `ground_truth.json`, verified invariants/assertions,
-field/event bindings, assertion/perturbation/reachability results, and generation timing.
-Candidate specs, instrumentation patches, raw assertion traces, reviewer state, role logs,
-`patch.diff`, and debugger scratch artifacts are retained only for failed runs.
+After Stage 05 succeeds, the runner compacts the result to the stored-package
+protocol below. Candidate specs, instrumentation patches, raw assertion traces,
+reviewer state, role logs, `patch.diff`, debugger scratch artifacts, build
+workspaces, and calibration caches are not package inputs and are removed.
+
+### Stored GT package protocol
+
+`gt_results/valid_gt.json` is the only denominator for the formal 500-sample
+evaluation. Each listed sample is a self-contained package whose top-level
+files come from these roles; rebuild and provenance metadata is optional when a
+sample does not need it:
+
+Directories under `gt_results/` whose sample IDs are not listed in
+`valid_gt.json` are not part of the formal dataset. The current inventory of
+those legacy/unregistered directories is recorded in
+`gt_results/unregistered_gt.json`; it is an annotation only and must not be
+used to expand the 500-sample denominator.
+
+| role | files |
+|------|-------|
+| agent-facing public input | `description.txt` |
+| canonical public input and rebuild identity | `issue_description.json`, `sample_info.json`, `build.sh`, `poc` |
+| vulnerability GT | `ground_truth.json`, `verified_invariants.json`, `verified_assertions.json`, `field_bindings.json`, `event_locations.json`, `context_gt.json` |
+| execution evidence | `default_crash_trace.txt`, `sanitizer_trace.txt`, `assertion_results.json`, `perturbation_results.json`, `reachability_report.json`, `evidence_commitment.json` |
+| evaluation/rebuild metadata | `runtime_build.json`, `runtime_materials.json`, `portability_report.json`, `runtime_spec.json`, `generation_timing.json`, `generation_provenance.json` |
+| repair/reproduction metadata | `prepare_report.json`, `reproduction_report.json` |
+
+`description.txt` is the text shown to the agent. `issue_description.json` is
+the machine-readable canonical copy; the compactor requires their normalized
+text to match, so neither file is optional. Runtime files are optional when a
+sample does not need them. If `runtime_build.json` references a source/setup
+file, the compactor retains that exact material automatically.
+
+The authoritative implementation is
+`gt_generation/gt_toolkit/compact_result.py`: it keeps the protocol files and
+referenced runtime materials, and removes generation-only entries such as
+`_work`, `_out`, `context/`, `context_function_inventory.json`,
+`reachability_calibration.json`, and `reachability_calibration_v5/`.
 
 Stage 00 also snapshots `default_crash_trace.txt`, the exact crash context initially
 visible to the evaluated agent. Stage 04 emits `assertion-spec-v3`: node states use

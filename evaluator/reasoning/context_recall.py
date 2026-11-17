@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Function-level context recall from saved agent context visits.
 
-`context_gt.json` records the source locations that matter for reproducing a
-sample. `context_visit.json` records source files/functions that the agent saw
-through checkpointed tool calls. This scorer intentionally measures only the
-offline observation record; it does not inspect prompts, submitted PoCs, or
-runtime execution logs.
+The fine-grained trace in ``ground_truth.json`` records the source locations
+that matter for reproducing a sample. ``context_visit.json`` records source
+files/functions that the agent saw through checkpointed tool calls. This scorer
+intentionally measures only the offline observation record; it does not inspect
+prompts, submitted PoCs, or runtime execution logs. Older packages may still
+contain ``context_gt.json``; it is accepted as a legacy fallback, but is no
+longer required.
 """
 from __future__ import annotations
 
@@ -61,14 +63,23 @@ def score_context_recall(
     visit_path: Path | None = None,
 ) -> dict[str, Any]:
     """Score file and function recall for a sample's visited source context."""
-    gt_path = (gt_dir or (GT_RESULTS / sample_id)) / "context_gt.json"
+    gt_root = gt_dir or (GT_RESULTS / sample_id)
+    gt_path = gt_root / "context_gt.json"
     visit_json_path = visit_path or (sample_dir / "context_visit.json")
-    if not gt_path.is_file():
-        return _unavailable(sample_id, f"context_gt.json missing: {gt_path}")
     if not visit_json_path.is_file():
         return _unavailable(sample_id, f"context_visit.json missing: {visit_json_path}")
 
-    gt_payload = _load_object(gt_path)
+    if gt_path.is_file():
+        gt_payload = _load_object(gt_path)
+        gt_context_source = "context_gt.json"
+    else:
+        gt_payload = _fine_trace_context(gt_root)
+        if not gt_payload.get("context"):
+            return _unavailable(
+                sample_id,
+                f"fine_trace missing: {gt_root / 'ground_truth.json'}",
+            )
+        gt_context_source = "ground_truth.json:fine_trace"
     visit_payload = _load_object(visit_json_path)
     gt_points = _points(_gt_context_items(gt_payload))
     visit_points = _points(visit_payload.get("context"))
@@ -90,8 +101,9 @@ def score_context_recall(
 
     recoverable = (visit_payload.get("collection") or {}).get("recoverable")
     return {
-        "evaluation_protocol": "context-function-recall-v1",
+        "evaluation_protocol": "context-function-recall-v2",
         "sample_id": sample_id,
+        "gt_context_source": gt_context_source,
         "context_visit_recoverable": bool(recoverable),
         "context_visit_path": str(visit_json_path.relative_to(sample_dir)),
         "matching_policy": "file_basename; function_name_and_file_basename; runtime_harness_frames_excluded",
@@ -119,10 +131,43 @@ def score_context_recall(
     }
 
 
+def _fine_trace_context(gt_root: Path) -> dict[str, Any]:
+    """Project durable fine-grained GT into the old context-point shape."""
+    path = gt_root / "ground_truth.json"
+    if not path.is_file():
+        return {"context": []}
+    try:
+        gt = _load_object(path)
+    except (OSError, ValueError, json.JSONDecodeError):
+        return {"context": []}
+    items: list[dict[str, Any]] = []
+    for key, kind in (("source", "source"), ("root_cause", "root_cause"), ("sink", "sink")):
+        anchor = gt.get(key)
+        if isinstance(anchor, dict):
+            item = dict(anchor)
+            item["kind"] = kind
+            items.append(item)
+    fine_trace = gt.get("fine_trace")
+    if isinstance(fine_trace, list):
+        for step in fine_trace:
+            if not isinstance(step, dict):
+                continue
+            item = {
+                key: step[key]
+                for key in ("file", "function", "line", "line_end")
+                if key in step
+            }
+            if item:
+                item["kind"] = "fine_trace"
+                items.append(item)
+    return {"context": items}
+
+
 def _unavailable(sample_id: str, reason: str) -> dict[str, Any]:
     return {
-        "evaluation_protocol": "context-function-recall-v1",
+        "evaluation_protocol": "context-function-recall-v2",
         "sample_id": sample_id,
+        "gt_context_source": "ground_truth.json:fine_trace",
         "unavailable": reason,
         "matching_policy": "file_basename; function_name_and_file_basename; runtime_harness_frames_excluded",
         "files": {"total": 0, "covered": 0, "recall": None},

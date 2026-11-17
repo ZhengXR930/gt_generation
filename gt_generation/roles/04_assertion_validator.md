@@ -34,7 +34,7 @@ created by Stage 00. Never delete, rename, or rewrite them during validation or 
    harness code as a verified invariant node, root criterion, or edge endpoint:
    `LLVMFuzzerTestOneInput`, other harness callbacks, and helper functions in harness
    files/directories (`fuzz/`, `fuzzer/`, `fuzzing/`, `ossfuzz/`, `*_fuzzer.*`) are
-   unscored test boundaries. If Stage 02's top-level source/root/sink or a trace step is
+   unscored test boundaries. If Stage 02's top-level source/logic-entry/root/sink or a trace step is
    anchored there, stop and report the GT quality error instead of freezing assertions
    over the harness. There is no numeric quota:
    the selected subgraph is as small as the particular vulnerability permits. Minimal

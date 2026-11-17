@@ -76,18 +76,19 @@ existing GT. Do not request unrelated exploratory measurements. Use this only wh
 gap is load-bearing and static source analysis has genuinely been exhausted; a runtime
 detail not required to close the chain still defers to Stage 04.
 
-Trace steps have no `role` or `kind`. Verify each top-level `source`, `root_cause`, and
-`sink` through its explicit `trace_step` link, including the linked node's source
+Trace steps have no `role` or `kind`. Verify each top-level `source`, `logic_entry`,
+`root_cause`, and `sink` through its explicit `trace_step` link, including the
+linked node's source
 location and semantics. Review all other steps by their source operation and typed
 dependencies, not by a generated label. Coarse steps are unlabeled function-level
 waypoints.
 
-Reject any top-level `source`, `root_cause`, or `sink` anchored in fuzzing harness
-code. `LLVMFuzzerTestOneInput` and any other harness entry are unscored test
+Reject any top-level `source`, `logic_entry`, `root_cause`, or `sink` anchored in
+fuzzing harness code. `LLVMFuzzerTestOneInput` and any other harness entry are unscored test
 boundaries, never scored anchors. The same applies to helper functions in harness-only
 files or directories such as `fuzz/`, `fuzzer/`, `fuzzing/`, `ossfuzz/`, or
 `*_fuzzer.*`: they may appear as ordinary trace context only when unavoidable, but the
-scored source/root/sink must be the project statement that consumes the input, creates
+scored source/logic-entry/root/sink must be the project statement that consumes the input, creates
 the vulnerable state, or performs the unsafe operation. This misanchoring is most likely
 on shallow traces where the harness calls the vulnerable function directly; in that case
 the scored source is that function's own consuming statement and the sink is the project
