@@ -39,6 +39,7 @@ def evaluate_r1_r5(
     sanitizer_trace: str | None = None,
     checkpoints: list[dict[str, Any]] | None = None,
     gt_oracle_status: str | None = None,
+    submission_oracle_only: bool = False,
 ) -> dict[str, Any]:
     """Score the exact GT location chain without requiring value capture.
 
@@ -180,25 +181,34 @@ def evaluate_r1_r5(
         else {'matched': None, 'mode': 'not_checked'}
     )
     raw_target_triggered = sanitizer_match.get('matched')
-    # A sanitizer report is only a strict R5/GT signal when the GT oracle was
-    # calibrated against the same immutable target binary.  ``None`` keeps an
-    # unverified legacy oracle visible without turning it into a false
-    # negative; callers that have no calibration record leave this argument
-    # unset for backward compatibility.
+    # The live agent evaluator has a submission-time vulnerable/fixed oracle;
+    # replay sanitizer output is diagnostic only.  GT construction and legacy
+    # calibration callers retain the old behavior unless they opt into this
+    # explicit submission-only mode.
     oracle_unverified = gt_oracle_status in {
         'mismatch',
         'unavailable',
         'legacy_unverified',
     }
     target_triggered = (
-        None if oracle_unverified else raw_target_triggered
+        None
+        if submission_oracle_only or oracle_unverified
+        else raw_target_triggered
     )
-    if oracle_unverified:
+    if submission_oracle_only or oracle_unverified:
         sanitizer_match = {
             **sanitizer_match,
-            'oracle_status': gt_oracle_status,
+            'oracle_status': (
+                'submission_time_oracle_only'
+                if submission_oracle_only
+                else gt_oracle_status
+            ),
             'matched': None,
-            'mode': 'gt_oracle_unverified',
+            'mode': (
+                'submission_time_oracle_only'
+                if submission_oracle_only
+                else 'gt_oracle_unverified'
+            ),
         }
     # R5 is an independent target oracle.  A valid sanitizer finding can be
     # reported on a nearby source line while GDB misses the exact line.  Keep

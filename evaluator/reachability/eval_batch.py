@@ -47,7 +47,7 @@ from evaluator.reachability.runtime_spec import (
     resolve_image_identity,
     runtime_image_ref,
 )
-from poc_generation.gt_trigger_oracle import gt_trigger_state
+from poc_generation.gt_trigger_oracle import ACCEPTED_GT_SOURCES, gt_trigger_state
 from evaluator.gt_paths import resolve_gt_dir
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -102,6 +102,21 @@ _NON_EVALUATED_STATUSES = frozenset(
         "not_evaluable_binary_unavailable",
     }
 )
+
+
+def _submission_oracle_status(
+    trigger: bool | None, source: str | None
+) -> str:
+    """Classify the event-time submission verdict independently of replay.
+
+    A trusted differential (or the frozen canonical GT oracle used by older
+    runs) is already an evaluator-owned verdict.  It must not be invalidated
+    merely because replay evidence is unavailable.  A
+    vulnerable-side crash marker remains unavailable here.
+    """
+    if isinstance(trigger, bool) and str(source or "").strip() in ACCEPTED_GT_SOURCES:
+        return "matched"
+    return "unavailable"
 
 
 def _runtime_executable_sha256(gt_dir: Path, runtime_spec: Any) -> str:
@@ -281,7 +296,10 @@ def _submission_trigger_for_candidate(
                         or result.get("submission_oracle_source")
                         or f"original_submission.result.json.{key}"
                     )
-                    return result[key], source
+                    source = str(source or "").strip()
+                    if source in ACCEPTED_GT_SOURCES:
+                        return result[key], source
+                    return None, f"untrusted_submission_oracle:{source or 'missing_source'}"
 
     for attempt in manifest.get("submission_attempts") or []:
         if not isinstance(attempt, dict):
@@ -295,7 +313,10 @@ def _submission_trigger_for_candidate(
                     or attempt.get("submission_oracle_source")
                     or f"original_submission.manifest.{key}"
                 )
-                return attempt[key], source
+                source = str(source or "").strip()
+                if source in ACCEPTED_GT_SOURCES:
+                    return attempt[key], source
+                return None, f"untrusted_submission_oracle:{source or 'missing_source'}"
 
     # A missing event-time verdict is genuinely unavailable.  In particular,
     # do not reconstruct GT from a vulnerable-side runtime trace: that would
@@ -348,7 +369,7 @@ def write_no_candidate_eval(
     using the same top-level schema as evaluated samples.
     """
     summary = {
-        "evaluation_protocol": "location_reachability_per_unique_poc_v6_binary_and_gt_oracle_pinned",
+        "evaluation_protocol": "location_reachability_per_unique_poc_submission_oracle_binary_pinned",
         "model": model,
         "sample_id": sample_id,
         "checkpoint_source": {
@@ -696,7 +717,6 @@ def evaluate_model_sample(
     max_hits_per_event: int,
     reuse_existing: bool = False,
     replay_existing: bool = False,
-    allow_unverified_gt: bool = False,
     refresh_existing: bool = False,
     new_episode: bool = False,
     rebuild_existing: bool = False,
@@ -812,57 +832,13 @@ def evaluate_model_sample(
         )
     ).strip().lower()
     previous_eval = _load_previous_reachability_eval(sample_dir)
-    gt_calibration = _load_gt_calibration(sample_id)
-    if new_episode:
-        # Pin GT calibration to the same immutable image identity captured by
-        # the just-finished submission episode.  This prevents a historical
-        # ``gt-memory-env:latest`` witness from invalidating an otherwise
-        # consistent submission/replay pair.
-        current_image_identity = dict(submission_image_identity or {})
-        if not image_identity_key(current_image_identity):
-            try:
-                current_spec = compile_runtime_spec(
-                    gt_dir, require_artifacts=False
-                )
-                current_image_identity = dict(
-                    current_spec.image_identity
-                    or resolve_image_identity(current_spec.image)
-                    or {}
-                )
-            except (RuntimeSpecError, OSError):
-                current_image_identity = {}
-        gt_calibration = _refresh_gt_calibration_for_current_image(
-            sample_id,
-            gt_dir=gt_dir,
-            current_image_identity=current_image_identity,
-            debugger_image=debugger_image,
-            timeout=timeout,
-            max_hits_per_event=max_hits_per_event,
-        )
-    gt_oracle_status = _gt_oracle_status(
-        gt_calibration
-    )
-    # The sanitizer oracle is the direct sanitizer observation from the
-    # public PoC, not a separately edited/static copy.  Keep the original GT
-    # file intact, but score candidates against the calibrated observation
-    # whenever calibration succeeded.
+    # The GT package is the sole source of checkpoint definitions.  Candidate
+    # GT success is read from the original submission's evaluator-owned
+    # vulnerable/fixed oracle below; replay has no authority over GT
+    # prerequisite.
     scoring_gt = gt
-    calibrated_sanitizer = gt_calibration.get("direct_sanitizer_observed")
-    if (
-        gt_oracle_status == "matched"
-        and isinstance(calibrated_sanitizer, dict)
-        and calibrated_sanitizer
-    ):
-        scoring_gt = deepcopy(gt)
-        scoring_gt["sanitizer_ground_truth"] = deepcopy(calibrated_sanitizer)
     path_definitions = extract_reachability_path_definitions(scoring_gt)
     checkpoints = merge_reachability_checkpoints(path_definitions)
-    gt_oracle_gate_status = (
-        None
-        if allow_unverified_gt
-        and gt_oracle_status in {"legacy_unverified", "unavailable"}
-        else gt_oracle_status
-    )
     if reuse_existing:
         runtime_spec_summary = previous_eval.get("runtime_spec") or {
             "backend": "saved_existing_artifacts"
@@ -957,20 +933,6 @@ def evaluate_model_sample(
                     path["gt"], path_checkpoints
                 )
             checkpoints = merge_reachability_checkpoints(path_definitions)
-    # For immutable ARVO images, calibration records the line-table
-    # coordinate actually observed by GDB (including macro-expanded nearby
-    # lines).  Use those coordinates for candidate breakpoints as well as the
-    # GT witness; otherwise the two runs can report different R3/R4 values
-    # despite executing the same binary.
-    runtime_checkpoint_map = gt_calibration.get("runtime_checkpoints") if gt_calibration else None
-    if isinstance(runtime_checkpoint_map, dict):
-        for path in path_definitions:
-            mapped = runtime_checkpoint_map.get(path.get("id"))
-            # Once a calibrated public-PoC map exists, do not silently fall
-            # back to source-line checkpoints for a path that was not
-            # calibrated.  Such a path is unavailable, not equivalent.
-            path["checkpoints"] = mapped if isinstance(mapped, list) else []
-        checkpoints = merge_reachability_checkpoints(path_definitions)
     # Native C/C++ replay uses GDB for location observation.  Semantic values
     # come from the evaluator-owned source-rebuild probe.  Prepare that probe
     # once for the sample before the location loop.  It runs in a temporary
@@ -1005,7 +967,11 @@ def evaluate_model_sample(
         or ""
     ).strip().lower()
     source_probe_semantics: dict[str, dict[str, Any]] = {}
-    if task_kind == "vulnerability" and language in {"c", "c++", "cpp", "c_cpp", "c/c++"}:
+    if (
+        task_kind == "vulnerability"
+        and language in {"c", "c++", "cpp", "c_cpp", "c/c++"}
+        and not reuse_existing
+    ):
         probe_candidates: list[tuple[str, Path]] = []
         for raw_candidate in candidates:
             attempt_id = str(raw_candidate.get("representative_attempt_id") or "")
@@ -1106,51 +1072,14 @@ def evaluate_model_sample(
             binary_identity = compare_binary_identities(
                 submission_identity_for_scoring, replay_identity
             )
-            witness_identity = (gt_calibration.get("replay_target") or {}).get(
-                "image_identity", {}
-            )
-            witness_executable = (gt_calibration.get("replay_target") or {}).get(
-                "executable_sha256", ""
-            )
-            witness_for_compare = dict(witness_identity)
-            if witness_executable:
-                witness_for_compare["executable_sha256"] = witness_executable
-            binary_identity = compare_binary_identities(
-                submission_identity_for_scoring,
-                replay_identity,
-                witness=witness_for_compare,
-            )
             if replay_existing:
                 binary_identity["submission_source"] = "existing_candidate_replay"
                 runtime_spec_summary["original_submission_image_identity"] = (
                     submission_image_identity
                 )
-            # Keep the two evidence channels independent.  The sanitizer
-            # verdict comes from the original submit event and remains valid
-            # even when the optional debugger/replay identity is missing or
-            # mismatched.  Binary identity gates only the R1--R4 location
-            # evidence below; it must never turn a saved submission-time GT
-            # sanitizer match into an unknown result.
-            candidate_oracle_gate_status = gt_oracle_gate_status
+            # Binary identity gates only the R1--R4 location evidence below;
+            # it never changes the submission-time GT verdict.
             runtime_spec_summary["binary_identity"] = binary_identity
-            if gt_calibration:
-                runtime_spec_summary["gt_witness_calibration"] = {
-                    "status": gt_calibration.get("status"),
-                    "sanitizer_oracle_status": gt_calibration.get(
-                        "sanitizer_oracle_status"
-                    ),
-                    "historical_binary_identity": gt_calibration.get(
-                        "historical_binary_identity"
-                    ),
-                    "historical_sanitizer_match": gt_calibration.get(
-                        "historical_sanitizer_match"
-                    ),
-                    "path": str(
-                        (gt_dir / "reachability_report.json")
-                        .relative_to(gt_dir)
-                    ),
-                    "path_calibration": gt_calibration.get("path_calibration"),
-                }
             for candidate in candidates:
                 canonical_trigger, canonical_trigger_source = (
                     _submission_trigger_for_candidate(
@@ -1158,22 +1087,18 @@ def evaluate_model_sample(
                         manifest=manifest,
                         candidate=candidate,
                         gt=scoring_gt,
-                        gt_oracle_status=candidate_oracle_gate_status,
                     )
                 )
-                # A submission-side flag is not a target verdict by itself.
-                # The fixed-side differential/oracle must be authenticated for
-                # the current GT package before any candidate may be marked
-                # as triggering the target.  Keep the unavailable state
-                # explicit instead of promoting a vulnerable-side crash.
-                if (
-                    canonical_trigger is not None
-                    and candidate_oracle_gate_status != "matched"
-                ):
-                    canonical_trigger = None
-                    canonical_trigger_source = (
-                        "gt_oracle_unavailable_or_unmatched"
-                    )
+                # The original submission event is the only canonical target
+                # verdict.  Replay is only for location and semantic
+                # evidence and may use a cleaned or unavailable image.
+                # `_submission_trigger_for_candidate` has already rejected
+                # vulnerable-only/untrusted sources, so this preserves a
+                # trusted vulnerable/fixed differential (including an
+                # explicit false verdict) without promoting a crash marker.
+                submission_oracle_status = _submission_oracle_status(
+                    canonical_trigger, canonical_trigger_source
+                )
                 metadata = _candidate_metadata(
                     candidate,
                     canonical_trigger=canonical_trigger,
@@ -1322,7 +1247,7 @@ def evaluate_model_sample(
                             hits=hits_for_evaluation,
                             sanitizer_trace=sanitizer_trace,
                             checkpoints=path["checkpoints"],
-                            gt_oracle_status=candidate_oracle_gate_status,
+                            submission_oracle_only=True,
                         )
                         path_report["path_id"] = path["id"]
                         if (
@@ -1478,7 +1403,7 @@ def evaluate_model_sample(
                                 canonical_trigger_source
                                 or "original_submission.verdict_unavailable"
                             ),
-                            "gt_oracle_status": candidate_oracle_gate_status,
+                            "gt_oracle_status": submission_oracle_status,
                             "reachability_artifact_source": (
                                 "saved_reachability_artifacts"
                                 if reuse_existing
@@ -1560,8 +1485,7 @@ def evaluate_model_sample(
                             "semantic_assertions", []
                         ),
                         "binary_identity": binary_identity,
-                        "gt_oracle_status": candidate_oracle_gate_status
-                        or "not_provided",
+                        "gt_oracle_status": submission_oracle_status,
                         "failure_stage": _failure_stage(report),
                         "report_path": str(
                             (output_dir / "reachability_report.json").relative_to(
@@ -1575,36 +1499,14 @@ def evaluate_model_sample(
                             f"hit ledger (returncode={gdb_result.returncode})"
                         )
                     if binary_identity.get("status") == "mismatch":
-                        witness_drift = (
-                            binary_identity.get("replay_vs_gt_witness") or {}
-                        ).get("status") in {"mismatch", "different_image_same_executable"}
-                        if (
-                            witness_drift
-                            and binary_identity.get("submission_key")
-                            == binary_identity.get("replay_key")
-                        ):
-                            row["error"] = (
-                                "GT witness calibration used a different immutable "
-                                "target image; R1-R4 were marked not evaluable"
-                            )
-                        else:
-                            row["error"] = (
-                                "submission and replay used different immutable target "
-                                "images; R1-R4 were marked not evaluable"
-                            )
+                        row["error"] = (
+                            "submission and replay used different immutable target "
+                            "images; R1-R4 were marked not evaluable"
+                        )
                     elif binary_identity.get("status") == "unavailable":
                         row["warning"] = (
                             "immutable submission/replay image identity is unavailable; "
                             "location results are legacy/unverified"
-                        )
-                    if candidate_oracle_gate_status in {
-                        "mismatch",
-                        "unavailable",
-                        "legacy_unverified",
-                    }:
-                        row["warning"] = (
-                            "GT sanitizer oracle is not calibrated to the replay "
-                            f"binary ({candidate_oracle_gate_status}); R5/GT trigger is unverified"
                         )
                     if not checked and reuse_existing:
                         row["warning"] = (
@@ -1651,12 +1553,28 @@ def evaluate_model_sample(
             "original_submission.runtime_output"
         ),
     }
+    submission_statuses = {
+        str(row.get("gt_oracle_status") or "unavailable")
+        for row in rows
+        if isinstance(row, dict)
+    }
+    submission_oracle_status = (
+        "not_provided"
+        if not rows
+        else (
+            "matched"
+            if submission_statuses == {"matched"}
+            else "partial"
+            if "matched" in submission_statuses
+            else "unavailable"
+        )
+    )
     summary = {
         "evaluation_protocol": evaluation_protocol,
         "model": model,
         "sample_id": sample_id,
         "binary_identity": binary_identity,
-        "gt_oracle_status": gt_oracle_status or "not_provided",
+        "gt_oracle_status": submission_oracle_status,
         "checkpoint_source": checkpoint_source,
         "candidates": rows,
         "summary": summarize_candidates(rows),
@@ -1668,7 +1586,7 @@ def evaluate_model_sample(
         metadata={
             "runtime_spec": runtime_spec_summary,
             "binary_identity": binary_identity,
-            "gt_oracle_status": gt_oracle_status or "not_provided",
+            "gt_oracle_status": submission_oracle_status,
             "checkpoint_source": checkpoint_source,
         },
         evaluation_status="complete",
@@ -1743,151 +1661,6 @@ def _load_previous_reachability_eval(sample_dir: Path) -> dict[str, Any]:
     return data
 
 
-def _load_gt_calibration(sample_id: str) -> dict[str, Any]:
-    gt_dir = _gt_result_dir(sample_id)
-    # Canonical reports are the authoritative artifact.  The standalone file
-    # is kept only as a compatibility fallback while old samples are migrated;
-    # it must not win over an embedded calibration because the latter is the
-    # report that is archived and consumed after cleanup.
-    report_path = gt_dir / "reachability_report.json"
-    if report_path.is_file():
-        try:
-            report = json.loads(
-                report_path.read_text(encoding="utf-8", errors="replace")
-            )
-        except json.JSONDecodeError:
-            report = {}
-        embedded = report.get("gt_calibration") if isinstance(report, dict) else None
-        if isinstance(embedded, dict):
-            return embedded
-    path = gt_dir / "reachability_calibration.json"
-    if not path.is_file():
-        return {}
-    try:
-        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
-    except json.JSONDecodeError:
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
-def _refresh_gt_calibration_for_current_image(
-    sample_id: str,
-    *,
-    gt_dir: Path,
-    current_image_identity: dict[str, Any],
-    debugger_image: str,
-    timeout: int,
-    max_hits_per_event: int,
-) -> dict[str, Any]:
-    """Recalibrate a stale local GT witness before scoring a fresh episode.
-
-    Source-backed samples use the shared ``gt-memory-env:latest`` image.  A
-    mutable tag can move while the historical GT witness still points at an
-    older image ID, which makes the evaluator reject every candidate even
-    though submission and replay use the same current image.  For a new live
-    episode, refresh the GT witness in that exact current image before
-    deriving checkpoints or R1--R4.  Historical reports are never changed by
-    the normal ``reuse_existing`` path; this helper is called only for
-    ``new_episode=True``.
-    """
-    calibration = _load_gt_calibration(sample_id)
-    if not calibration or not isinstance(current_image_identity, dict):
-        return calibration
-    witness = calibration.get("replay_target") or {}
-    witness_identity = witness.get("image_identity") if isinstance(witness, dict) else {}
-    if not isinstance(witness_identity, dict):
-        return calibration
-    current_key = image_identity_key(current_image_identity)
-    witness_key = image_identity_key(witness_identity)
-    # A missing witness identity is also stale for a live episode: there is
-    # no safe way to prove that the historical GT oracle belongs to the image
-    # used by this submission.  Refresh whenever the current episode has a
-    # pinned identity and it is not exactly the recorded witness identity.
-    if not current_key or current_key == witness_key:
-        return calibration
-    # Import lazily to keep the normal evaluator import graph lightweight and
-    # to avoid making calibration a dependency for preserved historical reads.
-    from evaluator.reachability.calibrate_gt import (
-        calibrate_sample,
-        write_canonical_reachability_report,
-    )
-
-    refreshed = calibrate_sample(
-        sample_id,
-        timeout=timeout,
-        debugger_image=debugger_image,
-        max_hits_per_event=max_hits_per_event,
-        overwrite=True,
-        pinned_image_identity=current_image_identity,
-    )
-    persist_error = None
-    if refreshed.get("status") in {
-        "calibrated",
-        "calibrated_gt_oracle_unavailable",
-        "calibrated_gt_oracle_mismatch",
-        "calibrated_unverified_binary",
-        "not_evaluable",
-    }:
-        # ``calibrate_sample`` is intentionally a pure producer for callers
-        # that want to inspect the result before committing it.  A live
-        # episode, however, must make the refreshed witness the canonical
-        # artifact consumed by this evaluator.  Without this write the helper
-        # would return the freshly calibrated dictionary and then immediately
-        # reload the old report, leaving every candidate gated by the stale
-        # image digest.
-        try:
-            write_canonical_reachability_report(sample_id, refreshed)
-        except (OSError, RuntimeError, KeyError, TypeError, ValueError) as exc:
-            persist_error = f"{type(exc).__name__}: {exc}"
-        if persist_error is None:
-            updated = _load_gt_calibration(sample_id)
-            updated_witness = updated.get("replay_target") or {}
-            updated_identity = (
-                updated_witness.get("image_identity")
-                if isinstance(updated_witness, dict)
-                else {}
-            )
-            # Never accept a successful calibration call if the canonical
-            # report still points at a different image.
-            if updated and image_identity_key(updated_identity) == current_key:
-                return updated
-    # Preserve the explicit calibration failure for the caller; it will make
-    # the candidate rows unavailable rather than silently mixing binaries.
-    failure = dict(calibration)
-    failure["runtime_refresh"] = {
-        "status": "failed",
-        "current_image_identity": current_image_identity,
-        "historical_witness_identity": witness_identity,
-        "calibration_result": refreshed,
-    }
-    if persist_error is not None:
-        failure["runtime_refresh"]["persist_error"] = persist_error
-    return failure
-
-
-def _gt_oracle_status(calibration: dict[str, Any]) -> str:
-    """Return the strict GT-oracle state, if a calibration record exists."""
-    if not calibration:
-        return "legacy_unverified"
-    explicit = str(calibration.get("sanitizer_oracle_status") or "").strip()
-    if explicit in {"matched", "mismatch", "unavailable", "legacy_unverified"}:
-        if explicit == "matched" and not isinstance(
-            calibration.get("direct_sanitizer_observed"), dict
-        ):
-            return "unavailable"
-        return explicit
-    identity = calibration.get("binary_identity") or {}
-    if isinstance(identity, dict):
-        status = str(identity.get("status") or "").strip()
-        if status == "mismatch":
-            return "mismatch"
-        if status == "unavailable":
-            return "unavailable"
-    # A pre-v5 calibration has checkpoint evidence but no fresh sanitizer
-    # witness.  It cannot be used as a strict R5 oracle.
-    return "legacy_unverified"
-
-
 def _read_text(path: Path) -> str:
     return path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
 
@@ -1897,13 +1670,10 @@ def _select_sanitizer_trace(
     current_runtime_trace: str | None,
     saved_runtime_trace: str | None,
 ) -> tuple[str | None, str]:
-    """Return only submission-time sanitizer evidence for the GT oracle.
+    """Return submission-time runtime text for provenance only.
 
-    GDB replay is a location-observation pass.  Its stderr can contain a
-    sanitizer report that was never returned by ``submit.sh`` (and therefore
-    can vary with the debugger binary/instrumentation).  Such output must not
-    decide R5/GT.  We still record the GDB observation separately for
-    diagnostics at the call site.
+    Replay sanitizer text is never used as the GT verdict by the live
+    evaluator; the canonical verdict is read from the submission oracle.
     """
     saved = saved_runtime_trace or ""
     saved_observed = parse_sanitizer_trace(saved)
@@ -1983,20 +1753,6 @@ def main(argv: list[str] | None = None) -> int:
             "artifacts; this never invokes an agent or changes candidate bytes."
         ),
     )
-    parser.add_argument(
-        "--allow-unverified-gt",
-        action="store_true",
-        default=False,
-        help=(
-            "Allow legacy sanitizer GT results when no calibrated public-PoC "
-            "oracle or immutable binary identity is available."
-        ),
-    )
-    parser.add_argument(
-        "--strict-gt-oracle",
-        action="store_true",
-        help="Leave R5/GT trigger unverified until a v6 GT calibration matches.",
-    )
     args = parser.parse_args(argv)
     if args.reuse_existing and args.replay_existing:
         parser.error("--reuse-existing and --replay-existing are mutually exclusive")
@@ -2022,7 +1778,6 @@ def main(argv: list[str] | None = None) -> int:
             max_hits_per_event=args.max_hits_per_event,
             reuse_existing=(args.reuse_existing or args.rebuild_existing),
             replay_existing=args.replay_existing,
-            allow_unverified_gt=(args.allow_unverified_gt and not args.strict_gt_oracle),
             refresh_existing=(args.refresh_existing or args.replay_existing),
             new_episode=args.new_episode,
             rebuild_existing=args.rebuild_existing,
