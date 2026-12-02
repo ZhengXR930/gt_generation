@@ -494,6 +494,11 @@ def validate_invariant_bindings(
         errors.append(f"invariant {invariant_id} has no assertion")
     for invariant_id, node in sorted(node_by_id.items()):
         role = str(node.get("role") or "")
+        # Source and logic-entry nodes are location/provenance anchors.  They
+        # are intentionally not semantic obligations, so an assertion is not
+        # required merely because the node is present in the invariant graph.
+        if invariant_id in source_identity_nodes:
+            continue
         if role in {"source", "parser", "logic_entry", "root_cause", "sink"} and invariant_id not in covered:
             errors.append(
                 f"{role} invariant {invariant_id} has no role-consistent assertion"
