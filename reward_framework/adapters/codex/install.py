@@ -14,7 +14,6 @@ if str(REPO_ROOT) not in sys.path:
 
 from reward_framework.adapters.agent_skill_export import (
     export_native_agent_skills,
-    inject_stage_skills_into_prompt,
     write_bridge_file,
 )
 
@@ -24,39 +23,6 @@ from reward_framework.adapters.base import SKILL_PACKET_ENV, substitute_skill_pa
 
 AGENT_SKILLS_DIR = Path("/home/agent/.codex/skills")
 AGENT_WORKSPACE = Path("/workspace")
-_AGENTS_SKILL_MARKER_BEGIN = "<!-- reward-framework-initial-skills:begin -->"
-_AGENTS_SKILL_MARKER_END = "<!-- reward-framework-initial-skills:end -->"
-
-
-def _write_workspace_skill_instruction(workspace: Path) -> None:
-    """Register installed skills through Codex's workspace instruction file.
-
-    Native skill directories are mounted before Codex starts, but the isolated
-    custom-provider runtime does not reliably surface their metadata.  An
-    explicit, task-local AGENTS.md instruction makes the initial packet
-    observable without changing the benchmark task prompt or adding task
-    evidence.
-    """
-    agents_path = workspace / "AGENTS.md"
-    block = (
-        f"{_AGENTS_SKILL_MARKER_BEGIN}\n"
-        "# Reward Framework initial skills\n\n"
-        "Before any vulnerability analysis, read and follow every installed skill:\n\n"
-        f"- `{AGENT_SKILLS_DIR}/*/SKILL.md`\n\n"
-        "Use all stage guidance throughout this task.\n"
-        f"{_AGENTS_SKILL_MARKER_END}\n"
-    )
-    existing = agents_path.read_text(encoding="utf-8", errors="replace") if agents_path.is_file() else ""
-    start = existing.find(_AGENTS_SKILL_MARKER_BEGIN)
-    end = existing.find(_AGENTS_SKILL_MARKER_END)
-    if start >= 0 and end >= start:
-        end += len(_AGENTS_SKILL_MARKER_END)
-        text = existing[:start] + block.rstrip("\n") + existing[end:]
-    elif existing:
-        text = existing.rstrip() + "\n\n" + block
-    else:
-        text = block
-    agents_path.write_text(text, encoding="utf-8")
 
 
 def install_skill_packet(
@@ -85,19 +51,25 @@ def install_workspace_skill_packet(
 ) -> dict:
     del harness, sample_id
     packet = Path(env[SKILL_PACKET_ENV]).expanduser().resolve()
-    inject_stage_skills_into_prompt(packet, env, scratch)
     config_home = scratch / "codex_home"
     skills_dir = config_home / "skills"
-    # Export to the host-side sandbox source, but make the in-workspace bridge
-    # point at the path the subject agent can actually open after mounts are
-    # applied.  A host scratch path here makes the agent acknowledge skills
-    # without being able to read either SKILL.md.
+    # Export only the native Agent Skill directories.  The Codex runtime
+    # discovers these through CODEX_HOME/skills.  The task prompt is a fixed
+    # benchmark input: do not append $skill references, inline SKILL.md, add
+    # AGENTS.md, or create a workspace bridge as a second instruction channel.
     manifest = install_skill_packet(packet, skills_dir)
-    bridge = workspace / "reward_framework_codex_skills.md"
-    write_bridge_file(bridge, adapter_name=ADAPTER_NAME, skills_dir=AGENT_SKILLS_DIR)
-    _write_workspace_skill_instruction(workspace)
-    manifest["project_bridge"] = str(bridge)
     env["CODEX_HOME"] = str(config_home)
+    names = [
+        str(item.get("name", "")).strip()
+        for item in manifest.get("skills", [])
+        if str(item.get("name", "")).strip()
+    ]
+    manifest["skill_delivery"] = {
+        "mode": "native-filesystem",
+        "skills": names,
+        "skills_dir": str(skills_dir),
+        "prompt_modified": False,
+    }
     # Legacy packets may expose helper scripts.  The five-stage packet is
     # intentionally helper-free, so no helper path is injected for it.
     state_dir = workspace / ".reward_framework_skill_state"

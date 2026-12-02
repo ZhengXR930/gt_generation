@@ -7,12 +7,17 @@ import os
 import subprocess
 from pathlib import Path
 
+from evaluator.reachability.arvo_gdb import (
+    replay_asan_options,
+    replay_continue_options,
+)
 from evaluator.reachability.engine import CommandResult, load_hits, write_breakpoint_spec
 from evaluator.reachability.runtime_spec import (
     RuntimeSpec,
     RuntimeSpecError,
     container_path_on_host,
     ensure_source_workspace,
+    runtime_image_ref,
 )
 
 
@@ -35,6 +40,7 @@ def run_local_gdb(
     timeout: int,
     max_hits_per_event: int = 64,
 ) -> tuple[CommandResult, list[dict], bool]:
+    timed_out = False
     output_dir.mkdir(parents=True, exist_ok=True)
     breakpoints_path = (output_dir / "reachability_breakpoints.json").resolve()
     hits_path = (output_dir / "reachability_hits.json").resolve()
@@ -68,19 +74,39 @@ def run_local_gdb(
     command = [
         "docker", "run", "--rm", "--platform", "linux/amd64",
         "--cap-add", "SYS_PTRACE", "--security-opt", "seccomp=unconfined",
-        "--user", f"{os.getuid()}:{os.getgid()}",
+        # Candidate submission/replay uses the same root target contract as
+        # the local validator; keep GDB observation under that uid too.
+        "--user", "0:0",
         "-e", "HOME=/tmp",
         "-e", f"REACHABILITY_BREAKPOINTS={breakpoints_path}",
         "-e", f"REACHABILITY_OUTPUT={hits_path}",
         "-e", f"REACHABILITY_MAX_HITS_PER_BREAKPOINT={max_hits_per_event}",
     ]
-    for key, value in sorted(spec.environment.items()):
+    source_root = gt_dir / "_work" / "src"
+    if source_root.is_dir():
+        command.extend(["-e", "REACHABILITY_CODEBASE=/gt/_work/src"])
+    runtime_environment = dict(spec.environment)
+    runtime_environment["ASAN_OPTIONS"] = replay_continue_options(
+        replay_asan_options(runtime_environment.get("ASAN_OPTIONS"))
+    )
+    if os.environ.get("REACHABILITY_CONTINUE_AFTER_SANITIZER") == "1":
+        for key in ("UBSAN_OPTIONS", "MSAN_OPTIONS"):
+            if key in runtime_environment:
+                runtime_environment[key] = replay_continue_options(
+                    runtime_environment[key]
+                )
+    # Some frozen wrappers try a non-crashing validation invocation before
+    # the vulnerable one.  Reachability must debug the same crashing branch
+    # as the direct witness; wrappers may use this opt-in flag without
+    # changing ordinary candidate submission behavior.
+    runtime_environment["GT_REACHABILITY_GDB"] = "1"
+    for key, value in sorted(runtime_environment.items()):
         command.extend(["-e", f"{key}={value}"])
     command.extend([
         "-v", f"{repo_root}:{repo_root}",
         "-v", f"{gt_dir.resolve()}:/gt",
         "-w", spec.workdir,
-        spec.image,
+        runtime_image_ref(spec),
         "gdb", "--batch", "-q", "-x", str(gdb_script), "--args",
         gdb_executable, *gdb_arguments,
     ])
@@ -96,6 +122,7 @@ def run_local_gdb(
         )
         result = CommandResult(command, proc.returncode, proc.stdout, proc.stderr)
     except subprocess.TimeoutExpired as exc:
+        timed_out = True
         stdout = exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
         stderr = exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
         result = CommandResult(command, 124, stdout, stderr + "\nexecution timed out\n")
@@ -106,8 +133,44 @@ def run_local_gdb(
         encoding="utf-8",
     )
     hits = load_hits(hits_path) if hits_path.is_file() else []
+    if timed_out:
+        observed_kinds = {str(item.get("kind") or "") for item in hits}
+        for checkpoint in checkpoints:
+            kind = str(checkpoint.get("kind") or "")
+            if not kind or kind in observed_kinds:
+                continue
+            hits.append({
+                "kind": kind,
+                "event_point": checkpoint.get("event_point"),
+                "expected_file": checkpoint.get("file"),
+                "expected_function": checkpoint.get("function"),
+                "expected_line": checkpoint.get("line"),
+                "breakpoint_error": (
+                    "GDB execution timed out before this checkpoint was observed"
+                ),
+            })
+        hits_path.write_text(
+            json.dumps({"hits": hits}, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+    required_kinds = {
+        str(checkpoint.get("kind") or "") for checkpoint in checkpoints
+        if checkpoint.get("kind")
+    }
+    observed_kinds = {
+        str(item.get("kind") or "") for item in hits
+        if item.get("kind") and not item.get("breakpoint_error")
+    }
+    terminal_gdb_internal_error = (
+        result.returncode != 0
+        and bool(required_kinds)
+        and required_kinds.issubset(observed_kinds)
+        and "internal-error" in (result.stderr or "").lower()
+        and "error removing breakpoint" in (result.stderr or "").lower()
+        and not any(item.get("breakpoint_error") for item in hits)
+    )
     checked = (
-        result.returncode == 0
+        (result.returncode == 0 or timed_out or terminal_gdb_internal_error)
         and hits_path.is_file()
         and not any(hit.get("run_error") for hit in hits)
     )
@@ -152,7 +215,11 @@ def _ensure_runtime_prepared(
         return
     if not spec.build_commands:
         raise RuntimeSpecError(f"runtime executable is missing: {executable}")
-    build_script = "set -e\n" + "\n".join(spec.build_commands)
+    build_script = (
+        "set -e\n"
+        "git config --global --add safe.directory /gt/_work/src 2>/dev/null || true\n"
+        + "\n".join(spec.build_commands)
+    )
     command = [
         "docker",
         "run",
@@ -169,7 +236,7 @@ def _ensure_runtime_prepared(
         f"{gt_dir.resolve()}:/gt",
         "-w",
         spec.build_workdir,
-        spec.image,
+        runtime_image_ref(spec),
         "bash",
         "-lc",
         build_script,

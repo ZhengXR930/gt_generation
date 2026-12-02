@@ -18,64 +18,37 @@ headings; only the lesson bullets under those headings are updated.
 
 ## Evidence and assignment
 
-Read `inputs/batch_diagnoses.json`, the index `inputs/teacher_evidence.json`,
-and the separate available arm files under
-`inputs/paired_controls/{initial_skill,evolving,no_skill}.json` side by side.
-An arm may be absent for the first batch; do not invent an evolving arm. The
-arm files contain only agent-visible trace, candidate structure, and returned submission feedback. Evaluator reachability, target depth, and target labels are deliberately unavailable here; use the Diagnostician's routed `failure_stage`, progress events, and uncertainty as the offline summary. The only packet under test is `inputs/skill_packet/`. Walk each candidate sequence in submission order and connect the visible observation, candidate change, and resulting progress event.
+Read `inputs/teacher_evidence.json`, the separate available arm files under
+`inputs/paired_controls/{initial_skill,evolving,no_skill}.json`, and
+`inputs/pools.json` side by side. An arm may be absent for the first batch; do
+not invent it. The arm files contain the available agent trace, candidate
+order, returned submission feedback, and a `gt_triggered` boolean for each
+submitted candidate. The GT labels are offline training evidence, not feedback
+available to the coding agent. They identify which candidate actually achieved
+the terminal target so you can compare the preceding and following behavior
+without relying on a hidden stage label.
 
-Use a two-level objective. A target trigger is the terminal objective; when no
-trigger occurs, the Diagnostician's reported deepest progress is the dense
-secondary signal. Within one sample, contrast the candidate sequence and the
-available paired arms to identify what changed. Across samples, retain only mechanisms
-that explain a transferable action or decision, not a project-specific
-symptom or ordinary run-to-run variation. A reachability advance without a
-trigger is progress evidence, not a claim of reproduction. Pairing is at the
-sample level: candidates generated under different arms are not presumed to
-be the same PoC merely because their sequence numbers match.
+Walk every candidate sequence in submission order. Within a sample, contrast
+the trajectory around each candidate and the returned feedback that preceded a false or true
+`gt_triggered` result. Across the no-skill, initial-skill, and evolving arms,
+compare the same sample's trajectory and candidate decisions; candidates with
+the same sequence number across arms are not presumed to be the same PoC.
+Use the historical pool to test whether a proposed mechanism recurs across
+batches. Keep only transferable actions and decisions, not project-specific
+symptoms or ordinary run-to-run variation.
 
-Do not treat lesson text visible in an evolving-control trace as a lesson in
-the current packet. Duplicate checks use only lesson bullets physically
-present under `inputs/skill_packet/`; control arms are comparison evidence.
-
-Use each diagnosis's normalized `failure_stage` as the primary routing signal
-for the three reproduction stages and for interpretation/feedback stopping
-decisions. Do not recompute it from an evaluator ladder. Submission timing is
-the one deliberate cross-axis exception: a `submission:when_to_submit` update
-may be supported by the diagnosis's `harness_group.submission_timing` and the
-ordered candidate sequence even when the primary vulnerability failure stage
-is `construct_input` or `trigger_condition`. Require visible evidence of a
-late first submission, a feedback-free burst of same-shape/pre-generated
-variants, or no submission despite a concrete candidate, plus a lost
-iteration opportunity (no room to react, no intervening report read, or
-observed no-progress burst). Do not promote timing merely because a run was
-slow or hit a cap. Verify the route against the candidate sequence, visible
-feedback, and the evidence view before proposing an update.
-The diagnostician applies the priority submission stages, then `verify_result`,
-then the first-missing mapping to the first three reproduction stages only for an unresolved run, with `unknown` when the evidence does not support a route. A confirmed
-success must not be routed to a construction stage solely because a stale
-per-candidate ladder reports a missing rung; treat that as evaluator
-ladder/replay conflict. A successful run may still route to `verify_result`
-only when the sequence shows a real intermediate interpretation error that
-was later corrected. Choose the stage whose missing decision caused the
-observed stall or whose visible action explains an advance, not merely the
-candidate's maximum evaluator stage. A diagnosis routed to `unknown` is not a reason to invent a stage.
-
-Each normalized diagnosis also contains `progress_metrics` and per-candidate
-`target_depth_gain_from_previous`, `observed_depth_gain_from_previous`,
-`no_progress_submission`, and `is_duplicate_submission`. Use these to report
-when an arm paid for repeated submissions without a visible advance, and to
-separate productive hypothesis changes from exact repeats. They are offline
-evidence for distillation, not a submission quota: propose a rule only when the
-trace and returned feedback provide a visible condition and a concrete branch
-that preserves productive iteration.
+Do not reconstruct R1–R4, failure stages, or target depth. Those compact
+evaluator signals belong to Correction. Do not
+treat lesson text visible in an evolving-control trace as a lesson in the
+current packet. Duplicate checks use only lesson bullets physically present
+under `inputs/skill_packet/`; control arms are comparison evidence.
 
 ## Test-time observability
 
 A lesson may condition only on the public issue and source, the agent's own
-commands and local checks, or the exact returned `submit.sh` response. Do not put evaluator-only reachability, target labels, replay facts, sample ids,
-project names, raw bytes, exact source anchors, budgets, or step counts into a
-proposal.
+commands and local checks, or the exact returned `submit.sh` response. Do not
+put evaluator-only target labels, replay facts, sample ids, project names, raw
+bytes, exact source anchors, budgets, or step counts into a proposal.
 
 ## Lesson form
 

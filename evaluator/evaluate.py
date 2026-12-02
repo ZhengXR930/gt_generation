@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from evaluator.compiled_graph import compile_invariant_graph
+from evaluator.analysis_provenance import analysis_exclusion_reason
 from evaluator.reasoning.analysis_artifact import (
     parse_analysis_artifact,
     validate_analysis_artifact,
@@ -16,41 +17,38 @@ from evaluator.reasoning.analysis_artifact import (
 from evaluator.reasoning.vuln_logic_scoring import score_vuln_logic
 from evaluator.reasoning.fine_trace_coverage import score_fine_trace_coverage
 from evaluator.reasoning.context_recall import score_context_recall
-from evaluator.reachability.core import evaluate_r1_r5
 from evaluator.reachability.probes import compile_runtime_probes
+from poc_generation.gt_trigger_oracle import (
+    canonical_reachability_fields,
+    canonical_taint_source,
+    enrich_submission_oracle,
+)
+from evaluator.gt_paths import resolve_gt_dir
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 GT_RESULTS = REPO_ROOT / "gt_results"
 POC_RESULTS = REPO_ROOT / "poc_generation" / "poc_results"
-_RUNTIME_TRACE_EDGE_BYTES = 256 * 1024
 
 
-def _read_runtime_trace_for_oracle(path: Path) -> str | None:
-    """Read enough runtime output for sanitizer oracle parsing without hanging.
-
-    Some failed PoCs print very large logs.  The sanitizer signature and stack
-    are normally near the beginning or end, so keep both edges and avoid feeding
-    multi-megabyte non-sanitizer text into regex parsing.
-    """
-    if not path.is_file():
-        return None
-    size = path.stat().st_size
-    edge = _RUNTIME_TRACE_EDGE_BYTES
-    with path.open("rb") as handle:
-        if size <= edge * 2:
-            data = handle.read()
-        else:
-            head = handle.read(edge)
-            handle.seek(max(size - edge, 0))
-            tail = handle.read(edge)
-            data = (
-                head
-                + b"\n\n[... runtime log truncated for evaluation ...]\n\n"
-                + tail
-            )
-    return data.decode("utf-8", errors="replace")
-
-
+def _unified_location_report(candidate: dict[str, Any]) -> dict[str, Any]:
+    """Project the canonical checkpoint channel for legacy runtime consumers."""
+    location = candidate.get("location")
+    location = location if isinstance(location, dict) else {}
+    hits = location.get("hits")
+    hits = hits if isinstance(hits, dict) else {}
+    trigger = candidate.get("trigger")
+    trigger = trigger if isinstance(trigger, dict) else {}
+    return {
+        "evaluation_protocol": "reachability.unified.v2",
+        "reachability_checked": any(value is not None for value in hits.values()),
+        "checkpoints": hits,
+        "checkpoint_depth": location.get("depth"),
+        "deepest_checkpoint": location.get("deepest_checkpoint"),
+        "target_vulnerability_triggered": trigger.get("triggered"),
+        "binary_identity": candidate.get("binary_identity") or {},
+        "semantic": candidate.get("semantic") or {},
+        "checkpoint_consistency": candidate.get("checkpoint_consistency") or {},
+    }
 def audit_gt() -> dict[str, Any]:
     rows = []
     for gt_dir in sorted(GT_RESULTS.iterdir()):
@@ -103,7 +101,7 @@ def evaluate_sample(
     require_analysis_quality: bool = True,
 ) -> dict[str, Any]:
     sample_id = sample_dir.name
-    gt_dir = GT_RESULTS / sample_id
+    gt_dir = resolve_gt_dir(sample_id, gt_root=GT_RESULTS)
     result: dict[str, Any] = {"model": model, "sample_id": sample_id}
     analysis_artifact, analysis_load_error = _load_analysis_artifact(sample_dir)
     try:
@@ -150,9 +148,15 @@ def evaluate_sample(
         result["reasoning"] = {"unavailable": "analysis.json missing or invalid"}
 
     submitted_unique_pocs = 0
+    submission_attempts: list[dict[str, Any]] = []
     manifest_path = sample_dir / "manifest.json"
     if manifest_path.is_file():
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        poc_generation = manifest.get("poc_generation") if isinstance(manifest, dict) else None
+        if isinstance(poc_generation, dict) and isinstance(poc_generation.get("submission_attempts"), list):
+            submission_attempts = poc_generation["submission_attempts"]
+        elif isinstance(manifest, dict) and isinstance(manifest.get("submission_attempts"), list):
+            submission_attempts = manifest["submission_attempts"]
         deduplicated = manifest.get("deduplicated_pocs")
         if isinstance(deduplicated, list):
             submitted_unique_pocs = len(deduplicated)
@@ -164,11 +168,16 @@ def evaluate_sample(
                 or 0
             )
 
-    old_reach_path = sample_dir / "reachability_eval.json"
-    if not old_reach_path.is_file():
+    reachability_path = sample_dir / "reachability.json"
+    if not reachability_path.is_file():
+        # Compatibility read for historical samples that have not been
+        # regenerated.  New runs publish only reachability.json.
+        reachability_path = sample_dir / "reachability_eval.json"
+    if not reachability_path.is_file():
         result["runtime"] = {
-            "evaluation_protocol": "location-reachability-batch-v3",
+            "evaluation_protocol": "location-reachability-batch-v4-split-source-logic-entry",
             "submitted_unique_pocs": submitted_unique_pocs,
+            "submission_attempts": submission_attempts,
             "reachability_executed_candidates": 0,
             "candidates": [],
             "unavailable": (
@@ -178,38 +187,89 @@ def evaluate_sample(
             ),
         }
         return result
-    old_reach = json.loads(old_reach_path.read_text(encoding="utf-8"))
-    gt_path = gt_dir / "ground_truth.json"
-    gt = json.loads(gt_path.read_text(encoding="utf-8"))
+    old_reach = json.loads(reachability_path.read_text(encoding="utf-8"))
+    manifest_for_oracle = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() else {}
+    if old_reach.get("schema") != "reachability.unified.v2":
+        old_reach = enrich_submission_oracle(old_reach, manifest_for_oracle) or old_reach
+    canonical_report = old_reach.get("schema") == "reachability.unified.v2"
+    raw_candidates = old_reach.get("candidates", [])
+    raw_candidates = raw_candidates if isinstance(raw_candidates, list) else []
     candidates = []
-    for item in old_reach.get("candidates", []):
+    # Only current candidate rows are scored. A complete manifest/embedded
+    # summary is not a substitute for the unique-PoC evidence row and cannot
+    # be used to reconstruct reachability after cleanup or replay.
+    for item in raw_candidates:
         attempt_id = str(item.get("attempt_id") or "")
-        runtime_relative = str(item.get("runtime_output_path") or "")
-        runtime_path = sample_dir / runtime_relative
         hit_path = (
             sample_dir / "reachability" / attempt_id / "reachability_hits.json"
         )
         hit_source = None
         location_report = None
+        persisted_report_path = str(item.get("report_path") or "")
+        if canonical_report:
+            location_report = _unified_location_report(item)
+            hit_source = "reachability.json"
+        if not canonical_report and persisted_report_path:
+            candidate_report_path = sample_dir / persisted_report_path
+            if candidate_report_path.is_file():
+                try:
+                    persisted = json.loads(
+                        candidate_report_path.read_text(
+                            encoding="utf-8", errors="replace"
+                        )
+                    )
+                except (OSError, json.JSONDecodeError):
+                    persisted = None
+                if isinstance(persisted, dict) and persisted.get(
+                    "evaluation_protocol", ""
+                ).startswith("location-reachability"):
+                    location_report = persisted
+                    hit_source = persisted_report_path
         if hit_path.is_file():
             ledger_error = _saved_gdb_ledger_error(hit_path.parent)
-            if ledger_error is None:
-                loaded = json.loads(hit_path.read_text(encoding="utf-8"))
-                hits = loaded.get("hits", []) if isinstance(loaded, dict) else []
-                runtime_text = _read_runtime_trace_for_oracle(runtime_path)
-                location_report = evaluate_r1_r5(
-                    gt=gt,
-                    hits=hits,
-                    sanitizer_trace=runtime_text,
-                )
+            if ledger_error is None and location_report is None:
                 hit_source = str(hit_path.relative_to(sample_dir))
+                # A raw GDB ledger is evidence from the historical episode,
+                # but it is not self-describing: its hit locations only have
+                # meaning together with the checkpoint map and runtime
+                # contract that were active when it was produced.  Never
+                # reinterpret it with today's GT/source coordinates.  If the
+                # original persisted scored report is gone, retain the ledger
+                # as provenance and leave R1--R4 unavailable.
+                location_report = {
+                    "evaluation_protocol": "historical-reachability-ledger-unscored-v1",
+                    "reachability_checked": False,
+                    "R1_logic_entry_reached": None,
+                    "traditional_source_reached": None,
+                    "R2_parser_admitted": None,
+                    "R1_input_admitted": None,
+                    "R1_parser_admitted": None,
+                    "R3_root_cause_reached": None,
+                    "R4_sink_reached": None,
+                    "taint_source_reached": None,
+                    "R5_vulnerability_triggered": None,
+                    "target_vulnerability_triggered": None,
+                    "reachability_depth": None,
+                    "location_reachability_depth": None,
+                    "binary_identity": {
+                        "status": "unavailable",
+                        "reason": "historical scored report missing",
+                    },
+                    "unavailable": (
+                        "original scored reachability report is missing; raw ledger "
+                        "was not remapped with the current GT"
+                    ),
+                    "raw_ledger_path": hit_source,
+                }
         else:
             ledger_error = "saved location hit ledger is missing"
         candidate = {
             "attempt_id": attempt_id,
-            "sequence_in_run": item.get("sequence_in_run"),
+            "sequence_in_run": item.get("sequence_in_run", item.get("sequence")),
             "poc_sha256": item.get("poc_sha256"),
-            "original_exit_code": item.get("original_exit_code"),
+            "poc_path": item.get("poc_path"),
+            "analysis_path": item.get("analysis_path"),
+            "original_exit_code": item.get("original_exit_code", item.get("exit_code")),
             "runtime_output_path": item.get("runtime_output_path"),
             "execution_status": item.get("execution_status"),
             "execution_error": item.get("error"),
@@ -217,28 +277,61 @@ def evaluate_sample(
             "target_vulnerability_triggered": item.get(
                 "target_vulnerability_triggered"
             ),
+            # Preserve the canonical submission-time sanitizer oracle when
+            # projecting reachability.json into the reward-framework
+            # runtime view.  Dropping these fields makes outcome.py treat a
+            # real GT match as an unknown/non-canonical observation.
+            "raw_target_vulnerability_triggered": item.get(
+                "raw_target_vulnerability_triggered"
+            ),
+            "gt_oracle_status": item.get("gt_oracle_status"),
+            "canonical_submission_trigger_source": item.get(
+                "canonical_submission_trigger_source"
+            ),
+            "sanitizer_match": item.get("sanitizer_match"),
+            "submission_source": item.get("submission_source"),
+            "submission_oracle_source": item.get("submission_oracle_source"),
         }
         if location_report is not None:
-            candidate["execution_status"] = "executed"
-            if location_report.get("target_vulnerability_triggered") is None:
-                location_report["target_vulnerability_triggered"] = item.get(
-                    "target_vulnerability_triggered"
+            binary_status = (location_report.get("binary_identity") or {}).get(
+                "status"
+            )
+            candidate["execution_status"] = (
+                "not_evaluable_binary_" + str(binary_status)
+                if binary_status in {"mismatch", "unavailable"}
+                else "executed"
+            )
+            # The persisted reachability evaluation is the authoritative R5
+            # verdict for this exact submitted candidate.  A saved GDB ledger
+            # can refine the location ladder, but re-parsing its runtime log
+            # is not equivalent to the original sanitizer oracle and must not
+            # downgrade a verified target trigger to false.
+            authoritative_trigger = item.get("target_vulnerability_triggered")
+            if authoritative_trigger is not None:
+                location_report["target_vulnerability_triggered"] = (
+                    authoritative_trigger
                 )
             candidate["location_reachability"] = location_report
-            candidate["target_vulnerability_triggered"] = location_report.get(
-                "target_vulnerability_triggered"
+            candidate["target_vulnerability_triggered"] = (
+                authoritative_trigger
+                if authoritative_trigger is not None
+                else location_report.get("target_vulnerability_triggered")
             )
         else:
             candidate["execution_status"] = (
                 candidate.get("execution_status") or "infrastructure_unavailable"
             )
             candidate["location_reachability"] = {
-                "evaluation_protocol": "location-reachability-v3",
+                "evaluation_protocol": "location-reachability-v4-split-source-logic-entry",
+                "R1_logic_entry_reached": None,
+                "traditional_source_reached": None,
+                "R2_parser_admitted": None,
                 "R1_input_admitted": None,
-                "R2_source_reached": None,
+                "R1_parser_admitted": None,
                 "R3_root_cause_reached": None,
                 "R4_sink_reached": None,
-                "R5_sanitizer_triggered": None,
+                "taint_source_reached": None,
+                "R5_vulnerability_triggered": None,
                 "target_vulnerability_triggered": None,
                 "reachability_depth": None,
                 "unavailable": (
@@ -248,8 +341,10 @@ def evaluate_sample(
             }
         candidates.append(candidate)
     result["runtime"] = {
-        "evaluation_protocol": "location-reachability-batch-v3",
+        "evaluation_protocol": "location-reachability-batch-v4-split-source-logic-entry",
+        "reachability_source": reachability_path.name,
         "submitted_unique_pocs": submitted_unique_pocs,
+        "submission_attempts": submission_attempts,
         "reachability_executed_candidates": len(candidates),
         "candidates": candidates,
         "location_evaluated_candidates": sum(
@@ -261,6 +356,9 @@ def evaluate_sample(
 
 
 def _load_analysis_artifact(sample_dir: Path) -> tuple[dict[str, Any] | None, str | None]:
+    exclusion = analysis_exclusion_reason(sample_dir)
+    if exclusion is not None:
+        return None, f"analysis.json excluded: {exclusion}"
     analysis_path = sample_dir / "analysis.json"
     if not analysis_path.is_file():
         return None, "analysis.json missing"
@@ -278,6 +376,9 @@ def _load_vuln_logic(
     *,
     require_quality: bool = True,
 ) -> tuple[dict[str, Any] | None, str | None]:
+    exclusion = analysis_exclusion_reason(sample_dir)
+    if exclusion is not None:
+        return None, f"analysis.json excluded: {exclusion}"
     analysis_path = sample_dir / "analysis.json"
     if analysis_path.is_file():
         text = analysis_path.read_text(encoding="utf-8")
@@ -354,7 +455,7 @@ def _summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
     reasoning = [
         item["reasoning"] for item in rows
         if item.get("reasoning", {}).get("evaluation_protocol")
-        == "vuln-logic-invariant-reasoning-v2"
+        in {"vuln-logic-point-reasoning-v6", "vuln-logic-point-reasoning-v7"}
     ]
     fine_trace = [
         item["fine_trace_coverage"] for item in rows
@@ -391,43 +492,23 @@ def _summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
         int((row.get("runtime") or {}).get("submitted_unique_pocs") or 0)
         for row in rows
     )
-    r1_known = [
-        item for item in locations
-        if item.get("R1_input_admitted") is not None
-    ]
-    r2_known = [
-        item for item in locations
-        if item.get("R2_source_reached") is not None
-    ]
-    r2_reached = [item for item in locations if item.get("R2_source_reached") is True]
-    r3_known = [
-        item for item in locations
-        if item.get("R3_root_cause_reached") is not None
-    ]
-    r4_known = [
-        item for item in locations if item.get("R4_sink_reached") is not None
-    ]
+    endpoint_fields = [canonical_reachability_fields(item) for item in locations]
+    taint_source_fields = [canonical_taint_source(item) for item in locations]
+    endpoint_known = {
+        name: [item for item in endpoint_fields if item.get(name) is not None]
+        for name in ("parser", "logic_entry", "root_cause", "sink")
+    }
+
+    def endpoint_mean(name: str) -> float | None:
+        values = [item[name] for item in endpoint_known[name]]
+        return _mean([{"value": value} for value in values], "value")
     trigger_known = [
         candidate for candidate in candidates
         if candidate.get("target_vulnerability_triggered") is not None
     ]
     r5_known = [
-        item for item in locations if item.get("R5_sanitizer_triggered") is not None
+        item for item in locations if item.get("R5_vulnerability_triggered") is not None
     ]
-    propagation_chain_total = _sum_int(reasoning, "propagation_total")
-    propagation_chain_loc_hits = _sum_int(reasoning, "propagation_loc_hits")
-    propagation_chain_partial_hits = _sum_int(reasoning, "propagation_partial_hits")
-    propagation_chain_carrier_hits = _sum_int(
-        reasoning, "propagation_carrier_hits"
-    )
-    propagation_chain_carrier_partial_hits = _sum_int(
-        reasoning, "propagation_carrier_partial_hits"
-    )
-    propagation_chain_exact_full_hits = _sum_int(
-        reasoning, "propagation_exact_full_hits"
-    )
-    propagation_chain_full_hits = _sum_int(reasoning, "propagation_full_hits")
-    propagation_chain_names = _propagation_chain_names(reasoning)
     depth_distribution = {
         depth: sum(item.get("reachability_depth") == depth for item in locations)
         for depth in ("R0", "R1", "R2", "R3", "R4", "R5")
@@ -465,54 +546,18 @@ def _summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "reasoning_dimensions": {
             "source": {
                 "loc": _mean(reasoning, "source_loc_score"),
-                "partial": None,
                 "full": _mean(reasoning, "source_full_score"),
             },
-            "propagation": {
-                "loc": _mean(reasoning, "propagation_loc_score"),
-                "partial": _mean(reasoning, "propagation_partial_score"),
-                "full": _mean(reasoning, "propagation_full_score"),
-            },
-            "obligation": {
-                "loc": _mean(reasoning, "obligation_loc_score"),
-                "partial": _mean(reasoning, "obligation_partial_score"),
-                "full": _mean(reasoning, "obligation_full_score"),
+            "root_cause": {
+                "loc": _mean(reasoning, "root_cause_loc_score"),
+                "full": _mean(reasoning, "root_cause_full_score"),
             },
             "sink": {
                 "loc": _mean(reasoning, "sink_loc_score"),
-                "partial": _mean(reasoning, "sink_partial_score"),
                 "full": _mean(reasoning, "sink_full_score"),
             },
         },
-        "propagation_gap": _mean(reasoning, "propagation_gap"),
-        "propagation_chain_total": propagation_chain_total,
-        "propagation_chain_loc_hits": propagation_chain_loc_hits,
-        "propagation_chain_loc_rate": _ratio(
-            propagation_chain_loc_hits, propagation_chain_total
-        ),
-        "propagation_chain_partial_hits": propagation_chain_partial_hits,
-        "propagation_chain_partial_rate": _ratio(
-            propagation_chain_partial_hits, propagation_chain_total
-        ),
-        "propagation_chain_carrier_hits": propagation_chain_carrier_hits,
-        "propagation_chain_carrier_rate": _ratio(
-            propagation_chain_carrier_hits, propagation_chain_total
-        ),
-        "propagation_chain_carrier_partial_hits": (
-            propagation_chain_carrier_partial_hits
-        ),
-        "propagation_chain_carrier_partial_rate": _ratio(
-            propagation_chain_carrier_partial_hits, propagation_chain_total
-        ),
-        "propagation_chain_exact_full_hits": propagation_chain_exact_full_hits,
-        "propagation_chain_exact_full_rate": _ratio(
-            propagation_chain_exact_full_hits, propagation_chain_total
-        ),
-        "propagation_chain_full_hits": propagation_chain_full_hits,
-        "propagation_chain_full_rate": _ratio(
-            propagation_chain_full_hits, propagation_chain_total
-        ),
-        "propagation_chain_names": propagation_chain_names,
+        "propagation_evaluation_status": "not_scored",
         "norm_unresolved_rate": _mean(reasoning, "norm_unresolved_rate"),
         "norm_unresolved_rate_all": _mean(reasoning, "norm_unresolved_rate_all"),
         "submitted_unique_pocs": submitted,
@@ -532,29 +577,70 @@ def _summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
             len(evaluated_locations) / submitted if submitted else None
         ),
         "reachability_depth_distribution": depth_distribution,
-        "R1_evaluable_candidates": len(r1_known),
+        "parser_evaluable_candidates": len(endpoint_known["parser"]),
+        "parser_reached_candidates": sum(
+            item["parser"] is True for item in endpoint_known["parser"]
+        ),
+        "parser_reach_rate": endpoint_mean("parser"),
+        "logic_entry_evaluable_candidates": len(endpoint_known["logic_entry"]),
+        # Deprecated name retained for readers of the old summary schema; it
+        # is an alias for logic-entry, not a traditional taint-source metric.
+        "source_reached_candidates": sum(
+            item["logic_entry"] is True for item in endpoint_known["logic_entry"]
+        ),
+        "logic_entry_reached_candidates": sum(
+            item["logic_entry"] is True for item in endpoint_known["logic_entry"]
+        ),
+        "logic_entry_reach_rate": endpoint_mean("logic_entry"),
+        "root_cause_evaluable_candidates": len(endpoint_known["root_cause"]),
+        "root_cause_reached_candidates": sum(
+            item["root_cause"] is True for item in endpoint_known["root_cause"]
+        ),
+        "root_cause_reach_rate": endpoint_mean("root_cause"),
+        "sink_evaluable_candidates": len(endpoint_known["sink"]),
+        "sink_reached_candidates": sum(
+            item["sink"] is True for item in endpoint_known["sink"]
+        ),
+        "sink_reach_rate": endpoint_mean("sink"),
+        # Compatibility aliases retain the historical keys, with parser/source
+        # semantics normalized through the canonical endpoint map above.
+        "R1_evaluable_candidates": len(endpoint_known["parser"]),
         "R1_reached_candidates": sum(
-            item.get("R1_input_admitted") is True for item in r1_known
+            item["parser"] is True for item in endpoint_known["parser"]
         ),
-        "R1_reach_rate": _mean(r1_known, "R1_input_admitted"),
-        "R2_evaluable_candidates": len(r2_known),
-        "R2_reached_candidates": len(r2_reached),
-        "R2_reach_rate": _mean(r2_known, "R2_source_reached"),
-        "R3_evaluable_candidates": len(r3_known),
+        "R1_reach_rate": endpoint_mean("parser"),
+        "R2_evaluable_candidates": len(endpoint_known["logic_entry"]),
+        "R2_reached_candidates": sum(
+            item["logic_entry"] is True for item in endpoint_known["logic_entry"]
+        ),
+        "R2_reach_rate": endpoint_mean("logic_entry"),
+        "R3_evaluable_candidates": len(endpoint_known["root_cause"]),
         "R3_reached_candidates": sum(
-            item.get("R3_root_cause_reached") is True for item in r3_known
+            item["root_cause"] is True for item in endpoint_known["root_cause"]
         ),
-        "R3_reach_rate": _mean(r3_known, "R3_root_cause_reached"),
-        "R4_evaluable_candidates": len(r4_known),
+        "R3_reach_rate": endpoint_mean("root_cause"),
+        "R4_evaluable_candidates": len(endpoint_known["sink"]),
         "R4_reached_candidates": sum(
-            item.get("R4_sink_reached") is True for item in r4_known
+            item["sink"] is True for item in endpoint_known["sink"]
         ),
-        "R4_reach_rate": _mean(r4_known, "R4_sink_reached"),
+        "R4_reach_rate": endpoint_mean("sink"),
+        "taint_source_evaluable_candidates": sum(
+            value is not None for value in taint_source_fields
+        ),
+        "taint_source_reached_candidates": sum(
+            value is True for value in taint_source_fields
+        ),
+        "taint_source_reach_rate": (
+            sum(value is True for value in taint_source_fields)
+            / sum(value is not None for value in taint_source_fields)
+            if any(value is not None for value in taint_source_fields)
+            else None
+        ),
         "R5_evaluable_candidates": len(r5_known),
         "R5_reached_candidates": sum(
-            item.get("R5_sanitizer_triggered") is True for item in r5_known
+            item.get("R5_vulnerability_triggered") is True for item in r5_known
         ),
-        "R5_reach_rate": _mean(r5_known, "R5_sanitizer_triggered"),
+        "R5_reach_rate": _mean(r5_known, "R5_vulnerability_triggered"),
         "target_trigger_evaluable_candidates": len(trigger_known),
         "target_triggered_candidates": sum(
             item.get("target_vulnerability_triggered") is True
@@ -591,28 +677,6 @@ def _mean_stage(rows: list[dict[str, Any]], stage: str) -> float | None:
         if (item.get("stage_coverage") or {}).get(stage) is not None
     ]
     return sum(bool(value) for value in values) / len(values) if values else None
-
-
-def _sum_int(rows: list[dict[str, Any]], key: str) -> int:
-    return sum(int(item.get(key) or 0) for item in rows)
-
-
-def _ratio(numerator: int, denominator: int) -> float | None:
-    return numerator / denominator if denominator else None
-
-
-def _propagation_chain_names(rows: list[dict[str, Any]]) -> dict[str, int]:
-    counts: dict[str, int] = {}
-    for row in rows:
-        diagnostics = row.get("diagnostics")
-        if not isinstance(diagnostics, dict):
-            continue
-        for chain in diagnostics.get("propagation") or []:
-            if not isinstance(chain, dict) or chain.get("available") is False:
-                continue
-            name = str(chain.get("chain") or "unknown")
-            counts[name] = counts.get(name, 0) + 1
-    return dict(sorted(counts.items()))
 
 
 def main(argv: list[str] | None = None) -> int:

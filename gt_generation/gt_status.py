@@ -4,7 +4,7 @@
 Scans gt_results/ against the dataset's sample universe and classifies every
 sample as:
   * complete   -- has the core GT artifacts AND passes the deterministic gates
-                  (root_cause_criterion binding + field_bindings/event_locations
+                  (root_cause_criterion binding + invariant-derived bindings/event_locations
                   coverage). Only these are recorded as "done".
   * incomplete -- a gt_results/ dir exists but is missing artifacts or fails a
                   gate (should be re-run).
@@ -36,7 +36,6 @@ CORE_FILES = (
     "ground_truth.json",
     "verified_assertions.json",
     "verified_invariants.json",
-    "field_bindings.json",
     "event_locations.json",
     "reachability_report.json",
 )
@@ -52,10 +51,57 @@ def _display_path(path: Path) -> str:
         return str(path)
 
 
-def classify(sample_id: str) -> tuple[str, str]:
+def _sample_dir_index() -> dict[str, list[Path]]:
+    """Map canonical sample ids to the actual published result directories.
+
+    Result directories intentionally carry a language prefix (c_, py_, java_),
+    while selection/valid manifests carry the canonical dataset id.  The
+    package's sample_info.json is the authoritative bridge; directory naming is
+    only a fallback for legacy packages that predate sample_info.json.
+    """
+    index: dict[str, list[Path]] = {}
+    for directory in GT_RESULTS.iterdir():
+        if not directory.is_dir():
+            continue
+        info_path = directory / "sample_info.json"
+        if not info_path.is_file():
+            continue
+        try:
+            info = json.loads(info_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(info, dict):
+            continue
+        ids = {
+            str(info.get(key)).strip()
+            for key in ("sample_id", "canonical_sample_id", "upstream_sample_id")
+            if info.get(key)
+        }
+        for sample_id in ids:
+            index.setdefault(sample_id, []).append(directory)
+    return index
+
+
+def _result_dir(sample_id: str, index: dict[str, list[Path]]) -> Path | None:
+    direct = GT_RESULTS / sample_id
+    if direct.is_dir():
+        return direct
+    candidates = index.get(sample_id, [])
+    if not candidates:
+        return None
+    # Prefer the published language-prefixed directory and avoid retry/backup
+    # artifacts when a package has more than one historical materialization.
+    preferred = [
+        path for path in candidates
+        if not any(token in path.name.lower() for token in ("retry", "backup", "archive"))
+    ] or candidates
+    return sorted(preferred, key=lambda path: path.name)[0]
+
+
+def classify(sample_id: str, index: dict[str, list[Path]] | None = None) -> tuple[str, str]:
     """Return (status, detail) for one sample: 'complete' | 'incomplete' | 'remaining'."""
-    d = GT_RESULTS / sample_id
-    if not d.is_dir():
+    d = _result_dir(sample_id, index or _sample_dir_index())
+    if d is None:
         return "remaining", "not started"
     missing = [f for f in CORE_FILES if not (d / f).is_file()]
     if missing:
@@ -77,8 +123,9 @@ def classify(sample_id: str) -> tuple[str, str]:
 
 def scan(sample_ids: list[str]) -> dict[str, list[tuple[str, str]]]:
     buckets: dict[str, list[tuple[str, str]]] = {"complete": [], "incomplete": [], "remaining": []}
+    index = _sample_dir_index()
     for sid in sample_ids:
-        status, detail = classify(sid)
+        status, detail = classify(sid, index)
         buckets[status].append((sid, detail))
     return buckets
 
@@ -92,6 +139,8 @@ def _load_sample_ids(selection: Path) -> list[str]:
     ids: list[str] = []
     for value in samples:
         if isinstance(value, dict) and value.get("sample_id"):
+            # Manifests use the canonical dataset id.  scan() resolves it to
+            # c_/py_/java_ through sample_info.json.
             ids.append(str(value["sample_id"]))
         elif isinstance(value, str) and value:
             ids.append(value)

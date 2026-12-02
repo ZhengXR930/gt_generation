@@ -1,0 +1,14 @@
+---
+name: poc-reproduction
+description: Use these learned PoC reproduction lessons when they match visible source or submission feedback.
+---
+
+# Learned PoC reproduction lessons
+
+- [construct_input#1] **Use when:** the candidate uses an explicitly structured nested container, TLV, or length-prefixed record and the harness rejects it, exits cleanly, or reports a generic driver/module frame before the issue-specific parser. **Do:** re-read the serializer/parser for required selectors, nesting, lengths, and field order, then rebuild the smallest well-formed envelope before changing vulnerable values. **Confirm / next:** if feedback reaches the issue-specific parser or removes the generic frame, move to `reach_vulnerable_code` or `trigger_condition`; if the same rejection, clean exit, or generic frame remains, revisit `construct_input`.
+
+- [reach_vulnerable_code#1] **Use when:** a raw or minimally wrapped payload runs cleanly and the harness source or returned banner shows an input dispatcher, mode selector, architecture selector, or container layer before the vulnerable parser. **Do:** inspect that dispatch logic and wrap or prefix the payload with the selector/header that routes to the vulnerable implementation before mutating deeper payload bytes. **Confirm / next:** if the returned stack or warnings move into the target parser, continue to `trigger_condition`; if the harness still only reports clean execution, revisit `construct_input` for the wrapper format.
+
+- [trigger_condition#1] **Use when:** the candidate is structurally accepted and reaches the relevant parser but exits normally or only emits non-fatal warnings. **Do:** preserve the valid outer framing and change the smallest set of semantically linked fields or objects that encode the missing source obligation, such as size versus buffer, offset versus chunk, owner versus duplicate entry, or producer versus later reference. **Confirm / next:** if the returned crash stack hits the issue's operation, go to `verify_result`; if the input is rejected or normalized away, revisit `construct_input` with the accepted framing as a constraint.
+
+- [verify_result#1] **Use when:** `submit.sh` returns a sanitizer crash in a plausible project path, but the top frames or candidate shape show only a broad named function, cleanup, validation, formatting, allocator-boundary, or driver-level failure rather than the public issue's specific sink or expected call chain. **Do:** keep that crashing input as the fallback and make the next revision target the missing source obligation or more specific consumer instead of finalizing on the broad frame alone. **Confirm / next:** finalize only when the returned stack reaches the named sink through the expected issue path; if revisions lose the crash or stay clean, revisit `trigger_condition` while preserving the best fallback.

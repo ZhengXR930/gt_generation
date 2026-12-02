@@ -21,7 +21,11 @@ from .signatures import (
 
 CHECKPOINT_KINDS = (
     'parser_admitted',
-    'source',
+    # ``source`` is the traditional taint-source observation and is not a
+    # ladder rung.  Keep its runtime kind explicit so it cannot be confused
+    # with the vulnerability logic entry.
+    'traditional_source',
+    'logic_entry',
     'root_cause_function',
     'sink_function',
     'root_cause_line',
@@ -33,6 +37,7 @@ CHECKPOINT_KINDS = (
 _ASSERTION_EVENT_RE = re.compile(r'ASSERT_EVT\s+point=([A-Za-z0-9_.:-]+)')
 _TRACE_EVENT_RE = re.compile(r'^ASSERT_EVT\s+(.*)$')
 _TRACE_CASE_RE = re.compile(r'^CASE\s+name=(\S+)\s+')
+_ENV_ASSIGNMENT_RE = re.compile(r'^([A-Za-z_][A-Za-z0-9_]*)=(.*)$')
 @dataclass
 class CommandResult:
     command: list[str]
@@ -48,6 +53,42 @@ def load_json(path: Path) -> dict[str, Any]:
     return data
 
 
+def legacy_source_is_logic_entry(gt: dict[str, Any]) -> bool:
+    """Whether the historical top-level ``source`` is the old ladder R1.
+
+    The first reachability protocol called the vulnerability logic-entry
+    checkpoint ``source``.  Later corrected GT samples explicitly marked
+    ``source`` as ``traditional_taint_source`` and stored it under
+    ``reachability_checkpoints.source``.  Only the unmarked historical form
+    is migrated to ``logic_entry``; an explicitly corrected traditional
+    source remains auxiliary and does not manufacture a ladder endpoint.
+    """
+    if not isinstance(gt, dict):
+        return False
+    if isinstance(gt.get('logic_entry'), dict):
+        return False
+    reachability = gt.get('reachability_checkpoints') or {}
+    if isinstance(reachability.get('logic_entry'), dict):
+        return False
+    source = gt.get('source')
+    if not isinstance(source, dict):
+        return False
+    nested_source = reachability.get('source')
+    role = str(
+        source.get('anchor_role')
+        or source.get('role')
+        or (nested_source.get('anchor_role') if isinstance(nested_source, dict) else '')
+        or (nested_source.get('role') if isinstance(nested_source, dict) else '')
+    ).strip().lower()
+    if role in {'traditional_taint_source', 'traditional_source', 'taint_source'}:
+        return False
+    # A nested source checkpoint is the explicit post-correction spelling for
+    # the auxiliary traditional source, even when old metadata is incomplete.
+    if isinstance(nested_source, dict):
+        return False
+    return True
+
+
 def extract_reachability_checkpoints(gt: dict[str, Any]) -> list[dict[str, Any]]:
     checkpoints: list[dict[str, Any]] = []
     reachability = gt.get('reachability_checkpoints') or {}
@@ -59,10 +100,39 @@ def extract_reachability_checkpoints(gt: dict[str, Any]) -> list[dict[str, Any]]
         parser_admitted['kind'] = 'parser_admitted'
         checkpoints.append(parser_admitted)
 
-    source = _location_from_gt_field(gt, 'source')
-    if source:
-        source['kind'] = 'source'
-        checkpoints.append(source)
+    # These are deliberately two independent observations.  ``logic_entry``
+    # is the first vulnerability-logic point and is the first ladder
+    # endpoint.  The historical protocol called this same checkpoint
+    # ``source``; migrate that unmarked spelling for old GT.  Corrected GT
+    # explicitly marks a traditional taint source and keeps it auxiliary.
+    logic_entry = _location_from_gt_field(gt, 'logic_entry') or _resolve_checkpoint(
+        reachability.get('logic_entry'), gt
+    )
+    if not logic_entry and legacy_source_is_logic_entry(gt):
+        logic_entry = _location_from_gt_field(gt, 'source')
+    if logic_entry:
+        logic_entry['kind'] = 'logic_entry'
+        checkpoints.append(logic_entry)
+    # Canonical corrected GT uses the top-level ``source`` for the
+    # traditional taint source and the top-level ``logic_entry`` for the
+    # vulnerability-logic entry.  They are independent anchors even when
+    # they happen to share a function or line.  ``traditional_source`` and
+    # ``reachability_checkpoints.source`` are read only as migration aliases;
+    # neither is allowed to redefine logic_entry.
+    traditional_source = None
+    source = gt.get('source')
+    if (
+        isinstance(source, dict)
+        and not legacy_source_is_logic_entry(gt)
+    ):
+        traditional_source = _location_from_gt_field(gt, 'source')
+    if not traditional_source:
+        traditional_source = _location_from_gt_field(gt, 'traditional_source')
+    if not traditional_source and isinstance(reachability.get('source'), dict):
+        traditional_source = _resolve_checkpoint(reachability.get('source'), gt)
+    if traditional_source:
+        traditional_source['kind'] = 'traditional_source'
+        checkpoints.append(traditional_source)
 
     root = _location_from_gt_field(gt, 'root_cause')
     if root:
@@ -85,6 +155,143 @@ def extract_reachability_checkpoints(gt: dict[str, Any]) -> list[dict[str, Any]]
         checkpoints.append(sink_line)
 
     return _dedupe_checkpoints(checkpoints)
+
+
+def extract_reachability_path_definitions(
+    gt: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Return the canonical path and any explicitly declared alternate paths.
+
+    Older GT contains one implicit path made from the historical ``source``
+    alias (now called ``logic_entry``), ``root_cause`` and ``sink``.  The
+    corrected traditional source is retained as a separate auxiliary
+    checkpoint.  A sample may also have a real,
+    independently verified entry
+    path that reaches the same vulnerability while bypassing the canonical
+    parser checkpoint.  Keep those paths separate so a strict canonical ladder
+    is not confused with a valid alternate reproduction.
+
+    Each alternate item may override ``reachability_checkpoints.parser_admitted``
+    and/or the top-level ``logic_entry``, ``traditional_source``, legacy
+    ``source``, ``root_cause`` and ``sink`` locations.  The shared root/sink
+    fields are inherited when they are not overridden.
+    """
+    paths: list[dict[str, Any]] = [
+        {
+            "id": "canonical",
+            "gt": gt,
+            "checkpoints": extract_reachability_checkpoints(gt),
+        }
+    ]
+    alternates = gt.get("alternate_reachability_paths") or []
+    if not isinstance(alternates, list):
+        return paths
+    for index, raw in enumerate(alternates, start=1):
+        if not isinstance(raw, dict):
+            continue
+        path_gt = dict(gt)
+        path_gt["reachability_checkpoints"] = dict(
+            raw.get("reachability_checkpoints") or {}
+        )
+        for field in (
+            "logic_entry",
+            "traditional_source",
+            "source",
+            "root_cause",
+            "sink",
+        ):
+            if isinstance(raw.get(field), dict):
+                path_gt[field] = raw[field]
+        path_id = str(raw.get("id") or f"alternate_{index}").strip()
+        if not path_id or path_id == "canonical":
+            path_id = f"alternate_{index}"
+        paths.append(
+            {
+                "id": path_id,
+                "gt": path_gt,
+                "checkpoints": extract_reachability_checkpoints(path_gt),
+            }
+        )
+    return paths
+
+
+def merge_reachability_checkpoints(
+    path_definitions: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Build the deduplicated breakpoint set for all candidate paths."""
+    checkpoints: list[dict[str, Any]] = []
+    for path in path_definitions:
+        checkpoints.extend(path.get("checkpoints") or [])
+    return _dedupe_checkpoints(checkpoints)
+
+
+def extract_gdb_assertion_checkpoints(gt_dir: Path) -> list[dict[str, Any]]:
+    """Build GDB checkpoints for the frozen semantic assertion events.
+
+    Location checkpoints and semantic checkpoints are separate evidence
+    channels, but they must be collected during the same replay.  The GT
+    package owns the assertion coordinates and any runtime bindings; the
+    candidate cannot provide either of them.  This helper deliberately skips
+    assertions without a source coordinate instead of inventing one.
+    """
+    try:
+        from harness_runtime.issue_location import _assertion_points
+
+        points = _assertion_points(gt_dir)
+    except Exception:
+        return []
+
+    result: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, int | None]] = set()
+    for order, point in enumerate(points):
+        event_point = str(point.get("point") or "").strip()
+        file_name = str(point.get("file") or "").strip()
+        function = str(point.get("function") or "").strip()
+        try:
+            line = int(point.get("line")) if point.get("line") is not None else None
+        except (TypeError, ValueError):
+            line = None
+        if not event_point or (not file_name and not function):
+            continue
+        key = (event_point, function or file_name, line)
+        if key in seen:
+            continue
+        seen.add(key)
+        captures: dict[str, str] = {}
+        bindings = point.get("runtime_bindings")
+        if isinstance(bindings, dict):
+            for field, binding in bindings.items():
+                if isinstance(binding, dict):
+                    expression = binding.get("expr") or binding.get("source_expr")
+                else:
+                    expression = binding
+                if expression is not None and str(expression).strip():
+                    captures[str(field)] = str(expression).strip()
+        relation_bindings = point.get("relation_bindings")
+        if isinstance(relation_bindings, dict):
+            for side in ("left", "right"):
+                binding = relation_bindings.get(side)
+                if not isinstance(binding, dict):
+                    continue
+                field = str(binding.get("field") or f"relation_{side}")
+                expression = binding.get("expr") or binding.get("source_expr")
+                if expression is not None and str(expression).strip():
+                    captures.setdefault(field, str(expression).strip())
+        result.append(
+            {
+                "kind": "assertion_event",
+                "event_point": event_point,
+                "assertion_role": [str(point.get("kind") or "observed")],
+                "expected_order": order,
+                "file": file_name,
+                "function": function,
+                "line": line,
+                "captures": captures,
+                "assertion_check": point.get("check") or [],
+                "assertion_from": point.get("from"),
+            }
+        )
+    return result
 
 
 def parse_assertion_trace_events(
@@ -359,12 +566,31 @@ def _resolve_checkpoint(raw: Any, gt: dict[str, Any]) -> dict[str, Any]:
     # branch that both accepted and rejected inputs execute. Existing GT uses
     # the checkpoint location directly and remains supported.
     admitted = raw.get('admitted_location') or raw.get('accepted_location')
-    location = _normalize_location(admitted if isinstance(admitted, dict) else raw)
+    location_raw = admitted if isinstance(admitted, dict) else raw
+    runtime = location_raw.get("runtime_location") if isinstance(location_raw, dict) else None
+    if isinstance(runtime, dict):
+        location = _normalize_location(runtime)
+        if location:
+            location["gt_file"] = location_raw.get("file")
+            location["gt_function"] = location_raw.get("function")
+            location["gt_line"] = location_raw.get("line")
+            location["runtime_mapping_status"] = "declared_runtime_coordinate"
+            location["runtime_mapping_reason"] = (
+                runtime.get("basis")
+                or "explicit runtime coordinate verified by GT-PoC GDB replay"
+            )
+        else:
+            location = _normalize_location(location_raw)
+    else:
+        location = _normalize_location(location_raw)
     if location:
         location['oracle_kind'] = (
-            'admitted_location'
-            if isinstance(admitted, dict)
-            else 'gt_parser_checkpoint'
+            raw.get('oracle_kind')
+            or (
+                'admitted_location'
+                if isinstance(admitted, dict)
+                else 'gt_parser_checkpoint'
+            )
         )
     return location
 
@@ -372,6 +598,25 @@ def _resolve_checkpoint(raw: Any, gt: dict[str, Any]) -> dict[str, Any]:
 def _location_from_gt_field(gt: dict[str, Any], field: str) -> dict[str, Any]:
     raw = gt.get(field)
     if isinstance(raw, dict):
+        # A source-level GT statement can be a declaration, generated-table
+        # row, or otherwise non-executable location.  Calibration may record
+        # an explicitly verified coordinate in the same immutable runtime
+        # binary.  Keep the source contract for audit while scoring the
+        # declared runtime coordinate; never infer this from a sanitizer
+        # frame.
+        runtime = raw.get("runtime_location")
+        if isinstance(runtime, dict):
+            location = _normalize_location(runtime)
+            if location:
+                location["gt_file"] = raw.get("file")
+                location["gt_function"] = raw.get("function")
+                location["gt_line"] = raw.get("line")
+                location["runtime_mapping_status"] = "declared_runtime_coordinate"
+                location["runtime_mapping_reason"] = (
+                    runtime.get("basis")
+                    or "explicit runtime coordinate verified by GT-PoC GDB replay"
+                )
+                return location
         return _normalize_location(raw)
     return {}
 
@@ -423,6 +668,7 @@ def run_gdb_reachability(
     breakpoints_path: Path,
     hits_path: Path,
     gdb_script: Path,
+    codebase: Path | None = None,
     timeout: int = 120,
 ) -> CommandResult:
     argv = shlex.split(command)
@@ -430,8 +676,18 @@ def run_gdb_reachability(
         raise ValueError('Empty debug command')
     hits_path.parent.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ)
+    while argv:
+        assignment = _ENV_ASSIGNMENT_RE.match(argv[0])
+        if assignment is None:
+            break
+        env[assignment.group(1)] = assignment.group(2)
+        argv.pop(0)
+    if not argv:
+        raise ValueError('Debug command has environment assignments but no executable')
     env['REACHABILITY_BREAKPOINTS'] = str(breakpoints_path)
     env['REACHABILITY_OUTPUT'] = str(hits_path)
+    if codebase is not None:
+        env['REACHABILITY_CODEBASE'] = str(codebase.resolve())
     full_command = [
         'gdb',
         '--batch',
@@ -441,15 +697,25 @@ def run_gdb_reachability(
         '--args',
         *argv,
     ]
-    proc = subprocess.run(
-        full_command,
-        text=True,
-        encoding='utf-8',
-        errors='replace',
-        capture_output=True,
-        timeout=timeout,
-        env=env,
-    )
+    try:
+        proc = subprocess.run(
+            full_command,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            capture_output=True,
+            timeout=timeout,
+            env=env,
+        )
+    except subprocess.TimeoutExpired as exc:
+        stdout = exc.stdout.decode(errors='replace') if isinstance(exc.stdout, bytes) else (exc.stdout or '')
+        stderr = exc.stderr.decode(errors='replace') if isinstance(exc.stderr, bytes) else (exc.stderr or '')
+        proc = subprocess.CompletedProcess(
+            full_command,
+            124,
+            stdout=stdout,
+            stderr=stderr + '\nexecution timed out\n',
+        )
     return CommandResult(
         command=full_command,
         returncode=proc.returncode,
@@ -488,6 +754,19 @@ def parse_sanitizer_trace(trace_text: str) -> dict[str, Any]:
     )
     if first:
         sanitizer_name, crash_type = first.group(1), first.group(2)
+        # ASan spells invalid frees as ``attempting free on address`` rather
+        # than using the canonical ``invalid-free`` class.  Normalize that
+        # wording so the fresh GT witness and historical oracle compare on
+        # the same crash mechanism.
+        header_end = trace_text.find('\n', first.start())
+        header = trace_text[first.start(): header_end if header_end >= 0 else len(trace_text)].lower()
+        if crash_type.lower() == 'attempting' and 'double-free' in header:
+            # ASan writes ``attempting double-free on ...``.  The generic
+            # ``attempting ... free`` branch must not downgrade this to the
+            # distinct invalid-free class.
+            crash_type = 'double-free'
+        elif crash_type.lower() == 'attempting' and 'free' in header:
+            crash_type = 'invalid-free'
     else:
         # UBSan findings are non-fatal and carry no ERROR: header; the SUMMARY
         # line is the only place the class is stated.

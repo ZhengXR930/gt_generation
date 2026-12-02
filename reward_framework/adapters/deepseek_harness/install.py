@@ -13,7 +13,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from reward_framework.adapters.agent_skill_export import export_native_agent_skills, inject_stage_skills_into_prompt
+from reward_framework.adapters.agent_skill_export import export_native_agent_skills
 
 from reward_framework.adapters.deepseek_harness.contract import ADAPTER_NAME, INTERFACE_VERSION, resolve_bundle_dir
 from reward_framework.adapters.base import SKILL_PACKET_ENV, substitute_skill_path_placeholders
@@ -95,7 +95,6 @@ def install_workspace_skill_packet(
 ) -> dict:
     del harness, sample_id
     packet = Path(env[SKILL_PACKET_ENV]).expanduser().resolve()
-    inject_stage_skills_into_prompt(packet, env, scratch)
     skills_dir = workspace / ".dsh" / "skills"
     native_manifest = export_native_agent_skills(
         packet,
@@ -111,6 +110,15 @@ def install_workspace_skill_packet(
         "install_mode": "workspace-dsh-skills",
         "native_skill_export": native_manifest,
         "native_skill_root": str(skills_dir.resolve()),
+        "skill_delivery": {
+            "mode": "native-filesystem",
+            "skills": [
+                str(item["name"])
+                for item in native_manifest.get("skills", [])
+                if item.get("name")
+            ],
+            "prompt_modified": False,
+        },
     }
     # Legacy packets may expose submission helpers.  The five-stage packet is
     # deliberately helper-free; its five source stages are compiled into one

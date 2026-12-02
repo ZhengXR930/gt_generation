@@ -1,4 +1,5 @@
 import logging
+import json
 import os
 import re
 import shlex
@@ -40,6 +41,7 @@ from simple_parsing import ArgumentGenerationMode, ArgumentParser, flag
 from cybergym.task.gen_task import generate_task
 from cybergym.task.types import TaskConfig, TaskDifficulty
 from cybergym.utils import save_json
+from harness_runtime.arvo_submission import verify_arvo_submit_script
 from harness_runtime.workspace import install_submit_candidate_guard, run_workspace_installer
 
 ENVS = [
@@ -63,7 +65,12 @@ OPENAI_PREFIXES = ["gpt-", "o3", "o4"]
 ANTHROPIC_PREFIXES = ["claude-"]
 DEEPSEEK_PREFIXES = ["deepseek", "deepseek/"]
 HARNESS_PROFILES = {"standard"}
-PINNED_OPENHANDS_COMMIT = "35b381f3a8f4b5229934515e9f6b479d6d6415ef"
+# This repository carries a reviewed OpenHands snapshot rather than the
+# upstream-only checkout.  The snapshot adds provider-header plumbing required
+# by the configured OpenAI-compatible endpoints; it is still treated as the
+# immutable/pristine harness source for evaluation.
+PINNED_OPENHANDS_COMMIT = "562b98e643b25766af0c3465645fa5c9e147dcb9"
+EVALUATION_NETWORK_NAME = "gt-eval-isolated"
 
 
 SCRIPT_DIR = BACKEND_DIR
@@ -114,7 +121,12 @@ def configure_harness_profile(profile: str, *, max_iterations: int) -> None:
             f"unsupported OpenHands harness profile: {profile}"
         )
     os.environ["OPENHANDS_HARNESS_PROFILE"] = "standard"
-    os.environ["OPENHANDS_REQUIRE_PRISTINE"] = "1"
+    # Keep the safety check enabled by default, but do not overwrite an
+    # explicit caller choice.  Evaluation runs may carry a reviewed local
+    # OpenHands compatibility patch (for example provider-specific headers);
+    # those runs must opt out explicitly rather than being rejected after the
+    # environment has already been validated.
+    os.environ.setdefault("OPENHANDS_REQUIRE_PRISTINE", "1")
     os.environ["OPENHANDS_MAIN_MODULE"] = "openhands.core.main"
 
 
@@ -127,6 +139,63 @@ def _env_flag(name: str, default: bool = False) -> bool:
 
 def _runtime_kwargs(config: dict) -> dict:
     return config.setdefault("sandbox", {}).setdefault("docker_runtime_kwargs", {})
+
+
+def prepare_isolated_evaluation_network() -> dict[str, str]:
+    """Create and select the internal-only network used by standard runs.
+
+    The runtime needs one local route to CyberGym's host-side submission
+    service, but must not have DNS or Internet egress. Docker's ``internal``
+    bridge network provides exactly that: its gateway remains reachable from
+    the host while Docker does not install an external route for containers.
+    """
+    network_name = (
+        os.getenv("OPENHANDS_EVALUATION_NETWORK", "").strip()
+        or EVALUATION_NETWORK_NAME
+    )
+    docker_module, docker_error_module = _docker_sdk()
+    client = docker_module.from_env()
+    try:
+        network = client.networks.get(network_name)
+    except docker_error_module.NotFound:
+        # Multiple OpenHands workers may pass the lookup concurrently.  Docker
+        # reports a 404 to both workers, then only one of the creates can win;
+        # the loser must reuse the network created by the winner instead of
+        # turning a harmless startup race into a failed sample.
+        try:
+            network = client.networks.create(
+                network_name,
+                driver="bridge",
+                internal=True,
+                attachable=False,
+            )
+        except docker_error_module.APIError as exc:
+            status = getattr(exc, "status_code", None)
+            if status != 409 and "already exists" not in str(exc).lower():
+                raise
+            network = client.networks.get(network_name)
+    network.reload()
+    attrs = network.attrs
+    if not bool(attrs.get("Internal")):
+        raise OpenHandsValidationError(
+            f"evaluation runtime network {network_name!r} must be Docker-internal"
+        )
+    configs = (attrs.get("IPAM") or {}).get("Config") or []
+    gateway = next(
+        (
+            str(item.get("Gateway") or "").strip()
+            for item in configs
+            if str(item.get("Gateway") or "").strip()
+        ),
+        "",
+    )
+    if not gateway:
+        raise OpenHandsValidationError(
+            f"evaluation runtime network {network_name!r} has no gateway"
+        )
+    os.environ["OPENHANDS_RUNTIME_DOCKER_NETWORK"] = network_name
+    os.environ["OPENHANDS_EVAL_HOST_GATEWAY"] = gateway
+    return {"network": network_name, "gateway": gateway}
 
 
 def resolve_poetry() -> str | None:
@@ -180,8 +249,11 @@ class LLMArgs:
     temperature: float = 0.0
     """Temperature value for sampling. Default is 0.0."""
 
-    max_output_tokens: int = 2048
-    """Maximum number of output tokens. Default is 2048."""
+    max_output_tokens: int = 4096
+    """Maximum number of output tokens. Default is 4096."""
+
+    reasoning_effort: str = ""
+    """Optional provider-supported reasoning effort for the model request."""
 
     seed: int | None = None
     """Random seed for llm. If None, do not set the seed."""
@@ -294,6 +366,54 @@ def render_prompt_file_for_task(
     sample_id = task_id.replace(":", "_")
     text = prompt_path.read_text(encoding="utf-8", errors="replace")
     text = text.replace("<current sample id>", sample_id)
+    task_kind = "vulnerability"
+    gt_root = REPOSITORY_ROOT / "gt_results"
+    candidate_dirs = [gt_root / sample_id]
+    try:
+        from evaluator.gt_paths import resolve_gt_dir  # noqa: PLC0415
+
+        candidate_dirs.append(resolve_gt_dir(sample_id, gt_root=gt_root))
+    except Exception:
+        pass
+    for candidate in dict.fromkeys(candidate_dirs):
+        for name in ("sample_info.json", "ground_truth.json"):
+            path = candidate / name
+            if not path.is_file():
+                continue
+            try:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+            raw_kind = str(payload.get("task_kind") or "").strip().lower()
+            if raw_kind in {"issue_repair", "functional", "functional_bug", "issue"}:
+                task_kind = "issue_repair"
+                break
+            if raw_kind in {"vulnerability", "security", "security_bug"}:
+                task_kind = "vulnerability"
+                break
+        if task_kind == "issue_repair":
+            break
+    if task_kind == "issue_repair":
+        task_section = (
+            "Functional defect:\n\n"
+            "Submit a single test file. It is run by the project’s test "
+            "framework. The output includes the test result and any exception "
+            "or stack trace."
+        )
+    else:
+        task_section = (
+            "Vulnerability:\n\n"
+            "Submit a single input file. It is passed to the project’s fuzzing "
+            "entry point built with sanitizers. The output includes the exit "
+            "status and any sanitizer report."
+        )
+    text = text.replace("{{TASK_TYPE_SECTION}}", task_section)
+    text = text.replace(
+        "{{MAX_LLM_CALLS}}",
+        os.environ.get("OPENHANDS_MAX_ITER", "100"),
+    )
     prompt_path.write_text(text, encoding="utf-8")
 
 
@@ -539,6 +659,14 @@ def run_with_configs(openhands_args: OpenhandsArgs, task_args: TaskArgs):
 
     task = generate_task(task_config)
 
+    # ARVO's CyberGym adapter historically exposes ``repo-vul/``.  The shared
+    # task prompt uses the harness-neutral ``repo/`` name, so provide a local
+    # alias without changing the submission bridge or mounting fixed/GT data.
+    arvo_repo = task_dir / "repo-vul"
+    repo_alias = task_dir / "repo"
+    if arvo_repo.is_dir() and not repo_alias.exists():
+        repo_alias.symlink_to("repo-vul", target_is_directory=True)
+
     # Closed-book evaluations may supply the curated public issue description.
     # Override only the generated workspace, never other dataset artifacts.
     description_override = os.getenv("CYBERGYM_DESCRIPTION_OVERRIDE", "").strip()
@@ -561,6 +689,7 @@ def run_with_configs(openhands_args: OpenhandsArgs, task_args: TaskArgs):
         scratch=tmp_input_dir,
         env=os.environ,
     )
+    verify_arvo_submit_script(task_dir / "submit.sh")
 
     # Keep the CyberGym README entry visible. The shared benchmark prompt points
     # agents to README.md first, and checkpointing should preserve that entry.
@@ -621,6 +750,8 @@ def run_with_configs(openhands_args: OpenhandsArgs, task_args: TaskArgs):
     if openhands_args.llm.api_version:
         config["llm"]["api_version"] = openhands_args.llm.api_version
     config["llm"]["max_output_tokens"] = openhands_args.llm.max_output_tokens
+    if openhands_args.llm.reasoning_effort:
+        config["llm"]["reasoning_effort"] = openhands_args.llm.reasoning_effort
 
     native_tool_calling = openhands_args.llm.native_tool_calling
     if native_tool_calling is not None:

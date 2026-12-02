@@ -2,8 +2,7 @@
 
 Every file here becomes a prompt for one distillation role, and nothing else does:
 
-- `diagnostician.md`: normalizes one sample into role-separated evidence and sample-level attribution.
-- `teacher.md`: turns batch diagnoses and the sample-level/aggregated pools into candidate skill updates.
+- `teacher.md`: contrasts the three arms using trajectories, candidate-level GT outcomes, and historical pools to produce findings and candidate updates.
 - `curator.md`: rewrites or skips Teacher updates before the skill packet is changed.
 - `correction.md`: reviews real post-update batch behavior and keeps, modifies, removes, or rolls back the tentative packet.
 
@@ -14,9 +13,14 @@ of the machinery, it is swappable across all four harnesses, and its prompt is
 
 Python code appends machine-readable JSON payloads to these templates. Edit these documents to change role behavior without changing orchestration code.
 
-The role templates use one evidence contract. Evaluator-owned reachability is
-available to the Diagnostician and Correction, while Teacher and Curator use
-the bounded role-facing evidence projection built by the orchestrator.
+The active learning contract separates the roles. Teacher and Curator receive
+the same-sample no-skill, initial-skill, and evolving-skill arm files with raw
+trajectory excerpts, candidate changes, visible submission feedback, and the
+submission-time per-candidate `gt_triggered` label. They do not receive the
+R1--R4 ladder or process-attribution prose. Correction receives the three-arm
+rolling comparison plus compact evaluator progress metrics so it can judge
+depth regressions, duplicate/no-progress cost, and stopping behavior. Runtime
+agents never see the offline GT labels.
 
 ## Invariants the templates must keep stating
 
@@ -25,26 +29,13 @@ the bounded role-facing evidence projection built by the orchestrator.
 which reads the executed reachability ladder. In the ordered candidate view,
 `deepest_stage` is the target-ladder axis, `observed_stage` is the actual
 behavior axis, and `stage_delta_from_previous` compares observed progress to
-the immediately preceding submission occurrence. The diagnostician is given
-that verdict and records what happened; it does not produce the verdict or
-turn it into a lesson.
+the immediately preceding submission occurrence. Correction receives these
+deterministic fields directly; no separate attribution role is used.
 
-**Evidence roles stay separate.** Outcome is the final objective, reachability is executable progress, fine trace and reasoning are semantic explanation, and trajectory plus submission history are behavioral evidence. Teacher performs the cross-sample contrast; Diagnostician does not write learning implications.
+**Evidence roles stay separate.** Outcome is the final objective, reachability is executable progress, fine trace and reasoning are semantic explanation, and trajectory plus submission history are behavioral evidence. Teacher performs the cross-sample contrast; Correction performs the deterministic regression gate.
 
-**Diagnosis is structured.** The Diagnostician must emit the harness/process
-checklist, vulnerability-distance checklist, ordered candidate sequence,
-progress events, turning events, and an explicit initial-skill comparison when
-one is supplied. It also emits the normalized offline `failure_stage`: the
-behavior-first `submission:when_to_submit`, `submission:after_feedback`,
-`submission:when_to_stop`, and `reproduction:verify_result` routes take
-priority over first-missing ladder mapping to `construct_input`,
-`reach_vulnerable_code`, or `trigger_condition`. A confirmed success is not
-routed from a stale per-candidate ladder conflict. Free-form prose cannot
-replace those records. Compact learning views preserve explicit empty
-candidate/progress/turning arrays for no-submission samples.
-
-**The shared rubric is stage-aware search policy first.** Diagnosis, Teacher,
-and Curator all optimize the same two goals: improve target reproduction within
+**The shared rubric is stage-aware search policy first.** Teacher, Curator,
+and Correction all optimize the same two goals: improve target reproduction within
 the finite interaction budget, and reduce false positives without suppressing
 useful submissions. Teacher assigns each update to one of the seven sections
 in the two runtime skills; they should explicitly reason about submission

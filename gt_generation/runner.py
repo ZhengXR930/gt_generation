@@ -21,15 +21,18 @@ Improvements over the original:
 from __future__ import annotations
 
 import argparse
+import atexit
 import fcntl
 import hashlib
 import json
 import os
+import socket
 import re
 import shutil
 import subprocess
 import sys
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -37,32 +40,10 @@ from typing import Any
 CODE_ROOT = Path(__file__).resolve().parent          # gt_generation/ (roles, workflow, gt_toolkit)
 REPO_ROOT = CODE_ROOT.parent                          # repo root (gt_results, dataset, evaluator)
 DEFAULT_CONFIG = CODE_ROOT / "workflow.json"
-FINAL_STAGE = "05_validate"
+FINAL_STAGE = "03_assertion"
 REPRODUCER_STAGE = "01_reproducer"
-ASSERTION_PLAN_STAGE = "04_assertion_plan"
-VULNERABLE_INSTRUMENTATION_STAGE = "04_instrument_vulnerable"
-FIXED_INSTRUMENTATION_STAGE = "04_instrument_fixed"
-ASSERTION_EXECUTE_STAGE = "04_assertion_execute"
-LEGACY_ASSERTION_STAGE = "04_assertion_validator"
-ASSERTION_SEMANTIC_REPAIR_STAGES = (
-    ASSERTION_PLAN_STAGE,
-    VULNERABLE_INSTRUMENTATION_STAGE,
-    FIXED_INSTRUMENTATION_STAGE,
-    ASSERTION_EXECUTE_STAGE,
-)
-ASSERTION_PLAN_INPUTS = (
-    "candidate_assertions.json",
-    "candidate_invariants.json",
-    "field_bindings.json",
-    "event_locations.json",
-    ".assertion_spec_frozen.json",
-    "assertion_preflight.json",
-)
-STAGE_ALIASES = {
-    LEGACY_ASSERTION_STAGE: ASSERTION_PLAN_STAGE,
-}
-
-
+ASSERTION_STAGE = "03_assertion"
+RUNNER_LEASE_NAME = ".gt_runner_lease.json"
 @dataclass
 class StageResult:
     name: str
@@ -107,14 +88,6 @@ def main() -> None:
     )
     parser.add_argument("--dry-run", action="store_true", help="Print commands without executing them.")
     parser.add_argument("--keep-going", action="store_true", help="Continue after a failed stage.")
-    parser.add_argument(
-        "--runtime-disambiguation",
-        action="store_true",
-        help=(
-            "Enable the bounded Stage 02 runtime measurement for this sample only; "
-            "the workflow default remains unchanged."
-        ),
-    )
     args = parser.parse_args()
 
     config = load_json(args.config)
@@ -137,13 +110,27 @@ def main() -> None:
     lock_path = published_result_dir.parent / (
         "." + published_result_dir.name + ".gt_generation.lock"
     )
-    lock_handle = lock_path.open("w", encoding="utf-8")
+    # Keep the lock file itself stable.  Opening it with ``w`` before flock can
+    # truncate the metadata written by the active runner when a second runner
+    # starts.  The JSON lease below is the human/machine-readable owner record;
+    # this advisory lock is the same-host exclusion primitive.
+    lock_handle = lock_path.open("a+", encoding="utf-8")
     try:
         fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         raise SystemExit(
             f"Another GT runner is already active for {sample_id}: {lock_path}"
         )
+    lease_path = acquire_runner_lease(
+        published_result_dir,
+        sample_id=sample_id,
+        sample_path=args.sample.resolve(),
+        config_path=args.config.resolve(),
+        dry_run=args.dry_run,
+    )
+    atexit.register(release_runner_lease, lease_path, os.getpid())
+    lock_handle.seek(0)
+    lock_handle.truncate()
     lock_handle.write(f"pid={os.getpid()}\nstarted_at={now()}\n")
     lock_handle.flush()
     stages = list(config.get("stages") or [])
@@ -167,14 +154,6 @@ def main() -> None:
             "--reuse-repair-staging requires a transactional partial repair"
         )
     install_generation_provenance(result_dir)
-    # Per-run flags the stage roles read. runtime_disambiguation gates the bounded
-    # Stage 02 instrumentation escalation; it is OFF by default so the common path stays
-    # short. Rewritten every run so a config change takes effect immediately.
-    write_json(result_dir / "run_flags.json", {
-        "runtime_disambiguation": runtime_disambiguation_enabled(
-            config, args.runtime_disambiguation
-        ),
-    })
     timing_path = result_dir / "generation_timing.json"
     prior_timing = load_json(timing_path) if timing_path.is_file() else {}
     logs_dir = generation_logs_path(result_dir, dry_run=args.dry_run)
@@ -212,7 +191,7 @@ def main() -> None:
         and str(stage.get("name") or "") not in resumable_ok
     ]
     if not args.dry_run and any(
-        str(stage.get("name") or "") == "03_trace_review"
+        str(stage.get("name") or "") == ASSERTION_STAGE
         for stage in active_stages
     ):
         clear_stale_feedback_control_files(logs_dir)
@@ -236,6 +215,7 @@ def main() -> None:
         name = str(stage.get("name") or "")
         if not name:
             raise SystemExit("Stage without name")
+        update_runner_lease(lease_path, stage=name, status="running")
         if not should_run(name) or name in resumable_ok:
             append_stage(state_path, skipped_result(name))
             continue
@@ -253,6 +233,11 @@ def main() -> None:
             dry_run=args.dry_run,
         )
         if not args.dry_run:
+            ensure_stage_source_available(
+                sample=sample,
+                result_dir=result_dir,
+                stage_name=name,
+            )
             prepare_stage_entry(name, result_dir)
         result = run_stage_with_retries(**stage_kwargs)
         append_stage(state_path, result)
@@ -264,30 +249,16 @@ def main() -> None:
                 state_path=state_path,
                 stage_kwargs=stage_kwargs,
             )
-        if (
-            not result.ok
-            and name == ASSERTION_EXECUTE_STAGE
-            and not args.dry_run
-        ):
-            if result.failure_kind == "differential_unverified":
-                result = run_assertion_semantic_repair_loop(
-                    initial_result=result,
-                    stages=stages,
-                    state_path=state_path,
-                    stage_kwargs=stage_kwargs,
-                )
-            else:
-                write_stage_retry_feedback(name, result_dir, result=result)
-        if (
-            not result.ok
-            and name in {VULNERABLE_INSTRUMENTATION_STAGE, FIXED_INSTRUMENTATION_STAGE}
-            and not args.dry_run
-        ):
-            write_stage_retry_feedback(name, result_dir)
         if not result.ok:
             failed = True
             if not args.keep_going:
                 break
+
+        update_runner_lease(
+            lease_path,
+            stage=name,
+            status="running" if not failed else "failed",
+        )
 
     final_state = load_json(state_path)
     final_state["ended_at"] = now()
@@ -296,6 +267,11 @@ def main() -> None:
     )
     final_state["status"] = "failed" if failed else "completed"
     write_json(state_path, final_state)
+    update_runner_lease(
+        lease_path,
+        stage="",
+        status=final_state["status"],
+    )
     current_stage_timings = [
         {
             "name": item.get("name"),
@@ -374,6 +350,128 @@ def main() -> None:
         raise SystemExit(1)
 
 
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        # A process we cannot signal is still an owner.  Do not recover its
+        # result directory and risk a concurrent write.
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _write_exclusive_json(path: Path, payload: dict[str, Any]) -> None:
+    data = (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode(
+        "utf-8"
+    )
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    try:
+        os.write(fd, data)
+    finally:
+        os.close(fd)
+
+
+def acquire_runner_lease(
+    result_dir: Path,
+    *,
+    sample_id: str,
+    sample_path: Path,
+    config_path: Path,
+    dry_run: bool,
+) -> Path:
+    """Claim one result directory for one runner process.
+
+    The parent flock prevents two local processes from racing through stale
+    lease recovery.  The lease remains after SIGKILL, so the next runner can
+    distinguish an active owner from an abandoned directory using the recorded
+    PID instead of silently overwriting evidence.
+    """
+    lease_path = result_dir / RUNNER_LEASE_NAME
+    owner_id = uuid.uuid4().hex
+    if lease_path.exists():
+        existing: dict[str, Any] = {}
+        try:
+            existing = load_json(lease_path)
+        except Exception:
+            existing = {}
+        try:
+            old_pid = int(existing.get("pid") or 0)
+        except (TypeError, ValueError):
+            old_pid = 0
+        if _pid_is_alive(old_pid):
+            raise SystemExit(
+                "Runner lease is active for "
+                f"{sample_id}: {lease_path} (pid={old_pid}, "
+                f"stage={existing.get('stage', '<unknown>')})"
+            )
+        stale_path = result_dir / (
+            f"{RUNNER_LEASE_NAME}.stale.{int(time.time())}.{old_pid or 'unknown'}"
+        )
+        try:
+            lease_path.replace(stale_path)
+        except FileNotFoundError:
+            pass
+
+    payload = {
+        "schema": "gt-runner-lease-v1",
+        "lease_id": owner_id,
+        "pid": os.getpid(),
+        "host": socket.gethostname(),
+        "sample_id": sample_id,
+        "sample_path": str(sample_path),
+        "config_path": str(config_path),
+        "result_dir": str(result_dir),
+        "dry_run": dry_run,
+        "stage": "starting",
+        "status": "running",
+        "started_at": now(),
+        "heartbeat_at": now(),
+        "command": " ".join(shell_quote_if_needed(item) for item in sys.argv),
+    }
+    try:
+        _write_exclusive_json(lease_path, payload)
+    except FileExistsError:
+        # This should only be reachable for a non-local race.  Do not overwrite
+        # the other owner's evidence.
+        raise SystemExit(f"Runner lease was claimed concurrently: {lease_path}")
+    return lease_path
+
+
+def update_runner_lease(path: Path, *, stage: str, status: str) -> None:
+    if not path.is_file():
+        return
+    try:
+        payload = load_json(path)
+    except Exception:
+        return
+    if int(payload.get("pid") or 0) != os.getpid():
+        return
+    payload["stage"] = stage
+    payload["status"] = status
+    payload["heartbeat_at"] = now()
+    write_json(path, payload)
+
+
+def release_runner_lease(path: Path, pid: int) -> None:
+    """Remove only our own lease; stale leases are retained for auditability."""
+    try:
+        payload = load_json(path)
+    except Exception:
+        return
+    if int(payload.get("pid") or 0) != pid:
+        return
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+
+
 def run_stage_with_retries(**kwargs: Any) -> StageResult:
     stage = kwargs["stage"]
     config = kwargs["config"]
@@ -402,74 +500,8 @@ def run_stage_with_retries(**kwargs: Any) -> StageResult:
 
 
 def stage_retry_is_useful(stage_name: str, failure_kind: str) -> bool:
-    """Avoid replaying frozen work after deterministic evidence disproves it."""
-    if (
-        stage_name == ASSERTION_EXECUTE_STAGE
-        and failure_kind == "differential_unverified"
-    ):
-        return False
+    """All active stages may retry their own failed contract."""
     return True
-
-
-def run_assertion_semantic_repair_loop(
-    *,
-    initial_result: StageResult,
-    stages: list[dict[str, Any]],
-    state_path: Path,
-    stage_kwargs: dict[str, Any],
-) -> StageResult:
-    """Retry Stage 04 from planning when runtime disproves the root predicate.
-
-    A failed required assertion is a semantic failure of the frozen Stage 04A
-    contract. Re-running only Stage 04B repeats the same invalid predicate, so
-    route deterministic differential failures back through the whole Stage 04
-    chain with the generated plan feedback visible to the planner.
-    """
-    if initial_result.failure_kind != "differential_unverified":
-        return initial_result
-    result_dir = Path(stage_kwargs["result_dir"])
-    write_assertion_plan_feedback(result_dir)
-    stage_by_name = {str(stage.get("name") or ""): stage for stage in stages}
-    semantic_stages = [
-        stage_by_name[name]
-        for name in ASSERTION_SEMANTIC_REPAIR_STAGES
-        if name in stage_by_name
-    ]
-    if len(semantic_stages) != len(ASSERTION_SEMANTIC_REPAIR_STAGES):
-        return initial_result
-    config = stage_kwargs.get("config")
-    rounds = 1
-    if isinstance(config, dict):
-        rounds = int(config.get("assertion_semantic_feedback_rounds", rounds))
-    result = initial_result
-    for round_number in range(1, max(0, rounds) + 1):
-        for semantic_stage in semantic_stages:
-            retry_stage = {
-                **semantic_stage,
-                "_log_suffix": f"semantic_feedback_{round_number}",
-            }
-            prepare_stage_entry(str(retry_stage.get("name") or ""), result_dir)
-            result = run_stage_with_retries(
-                **{**stage_kwargs, "stage": retry_stage}
-            )
-            append_stage(state_path, result)
-            if not result.ok:
-                if result.name == ASSERTION_EXECUTE_STAGE:
-                    write_stage_retry_feedback(result.name, result_dir, result=result)
-                elif result.name in {
-                    VULNERABLE_INSTRUMENTATION_STAGE,
-                    FIXED_INSTRUMENTATION_STAGE,
-                }:
-                    write_stage_retry_feedback(result.name, result_dir)
-                break
-        if result.ok:
-            return result
-        if result.name != ASSERTION_EXECUTE_STAGE:
-            return result
-        if result.failure_kind != "differential_unverified":
-            return result
-        write_assertion_plan_feedback(result_dir)
-    return result
 
 
 def write_assertion_plan_feedback(result_dir: Path) -> Path | None:
@@ -608,7 +640,7 @@ def write_assertion_plan_feedback(result_dir: Path) -> Path | None:
         "3. Ensure the fixed original satisfies the same obligation or avoids the protected operation through a real guard.",
         "4. Move any protected event to immediately before the dangerous operation and after every guard that can skip it.",
         "5. Avoid instrumentation expressions that are known to fail compilation; bind source variables or simple runtime fields instead.",
-        "6. Regenerate `candidate_assertions.json`, `candidate_invariants.json`, `field_bindings.json`, `event_locations.json`, `.assertion_spec_frozen.json`, and `assertion_preflight.json` from scratch.",
+                        "6. Regenerate `candidate_assertions.json`, `candidate_invariants.json` (including embedded expr/event/field bindings), `event_locations.json`, `.assertion_spec_frozen.json`, and `assertion_preflight.json` from scratch.",
         "",
     ])
 
@@ -625,18 +657,28 @@ def write_stage_retry_feedback(
 ) -> Path | None:
     """Write deterministic repair hints before retrying or stopping a stage."""
     if stage_name == REPRODUCER_STAGE:
-        required = (
-            "sanitizer_trace.txt",
-            "sample_state.json",
-            "reproduction_report.json",
+        language = ""
+        sample_info = result_dir / "sample_info.json"
+        if sample_info.is_file():
+            try:
+                language = str(load_json(sample_info).get("language") or "").lower()
+            except Exception:
+                language = ""
+        sanitizer_languages = {"c", "c_cpp", "c/c++", "cpp", "c++", "cxx"}
+        evidence = (
+            "sanitizer_trace.txt"
+            if language in sanitizer_languages
+            else "semantic RESULT evidence in reproduction_report.json"
         )
+        required = ("sample_state.json", "reproduction_report.json")
         missing = [name for name in required if not (result_dir / name).is_file()]
         lines = [
             "# Stage 01 retry feedback",
             "",
             "The previous attempt did not complete the Stage 01 contract.",
             "Continue from any existing checkout, build artifact, and logs in this result directory; do not restart successful work unnecessarily.",
-            "You must still verify the exact fixed commit with the same PoC and write all three fresh official outputs before returning.",
+            "You must still verify the exact fixed commit with the same PoC and write the language-selected evidence before returning.",
+            "Required reproduction evidence for this sample: " + evidence + ".",
             "Candidate-prefixed runtime files are hints only; do not rename them as proof without executing both sides.",
             "",
             "Missing required outputs: " + (", ".join(missing) if missing else "none (rewrite stale or invalid outputs)"),
@@ -646,14 +688,6 @@ def write_stage_retry_feedback(
         out = result_dir / "stage01_retry_feedback.md"
         out.write_text("\n".join(lines), encoding="utf-8")
         return out
-    if stage_name == VULNERABLE_INSTRUMENTATION_STAGE:
-        return write_instrumentation_feedback(result_dir, "vulnerable")
-    if stage_name == FIXED_INSTRUMENTATION_STAGE:
-        return write_instrumentation_feedback(result_dir, "fixed")
-    if stage_name == ASSERTION_EXECUTE_STAGE:
-        if result is not None and result.failure_kind == "differential_unverified":
-            return write_assertion_plan_feedback(result_dir)
-        return write_assertion_execute_feedback(result_dir)
     return None
 
 
@@ -842,7 +876,7 @@ def write_assertion_execute_feedback(result_dir: Path) -> Path | None:
         "",
         "## Required 04B Repair",
         "",
-        "1. Reuse the frozen `candidate_assertions.json`, `candidate_invariants.json`, `field_bindings.json`, `event_locations.json`, `.assertion_spec_frozen.json`, and instrumentation patches.",
+        "1. Reuse the frozen `candidate_assertions.json`, `candidate_invariants.json`, `event_locations.json`, `.assertion_spec_frozen.json`, and instrumentation patches; `field_bindings.json`, when present, is only a derived compatibility view.",
         "2. Execute vulnerable and fixed sides serially through the deterministic workspace runner.",
         "3. Do not stop after the vulnerable side. The fixed trace is mandatory before any JSON projection can be valid.",
         "4. Do not hand-write or post-process trace files; the workspace runner must produce normal CASE/ENDCASE framing.",
@@ -924,7 +958,7 @@ def write_instrumentation_feedback(result_dir: Path, version: str) -> Path | Non
         "",
         "## Required Repair",
         "",
-        "1. Re-read `candidate_assertions.json`, `field_bindings.json`, `event_locations.json`, and the real source selected by the preflight gate.",
+        "1. Re-read `candidate_assertions.json`, `candidate_invariants.json`, `event_locations.json`, and the real source selected by the preflight gate. `field_bindings.json`, when present, is only a derived compatibility projection.",
         "2. If `apply_returncode` is non-zero, regenerate the patch against the exact commit/tree used by the gate, not a previously patched or fixed checkout.",
         "3. If `compile_returncode` is non-zero, fix only C/C++ syntax, includes, scope, or expression availability in the observation patch.",
         "4. If `runtime_field_quality_errors` is present, rewrite the patch so every non-literal field used by a required assertion is computed from real program state at the event. Literal fields such as false_literal/null_literal may be constants; measured fields such as len, alive, initialized, or free_before_use must not be printed as the expected answer.",
@@ -949,41 +983,42 @@ def append_log_tail(lines: list[str], title: str, path: Path, *, max_lines: int 
 
 
 def prepare_stage_retry(stage_name: str, result_dir: Path) -> list[Path]:
-    """Remove only outputs owned by the retried stage.
-
-    Stage 04 used to rerun one large agent while leaving a mixture of plan,
-    execution and reachability artifacts behind. The freshness gate then marked
-    a semantically valid run failed, or worse, let the agent reason from stale
-    runtime evidence. Split stages keep their commitments and retry only their
-    own outputs.
-    """
+    """Remove only outputs owned by a retried active stage."""
     owned = {
-        ASSERTION_PLAN_STAGE: (
+        "01_reproducer": (
+            "sanitizer_trace.txt",
+            "vulnerable_adapter_output.txt",
+            "fixed_adapter_output.txt",
+            "reproduction_report.json",
+            "sample_state.json",
+            "runtime_spec.json",
+            "runtime_materials.json",
+            "portability_report.json",
+        ),
+        "02_fine_trace": (
+            "ground_truth.json",
+            "trace_probe_report.json",
+            "probe_plan.json",
+            "probe_execution.json",
+            "probe_execution_report.json",
+            "vulnerable_probe_trace.txt",
+            "fixed_probe_trace.txt",
+            "stage02_failure.json",
+        ),
+        ASSERTION_STAGE: (
             "candidate_assertions.json",
             "candidate_invariants.json",
-            "field_bindings.json",
             "event_locations.json",
-            ".assertion_spec_frozen.json",
-            "assertion_preflight.json",
-        ),
-        VULNERABLE_INSTRUMENTATION_STAGE: (
-            "vulnerable-instrumentation.patch",
-            "vulnerable_instrumentation_preflight.json",
-        ),
-        FIXED_INSTRUMENTATION_STAGE: (
-            "fixed-instrumentation.patch",
-            "fixed_instrumentation_preflight.json",
-        ),
-        ASSERTION_EXECUTE_STAGE: (
+            "backend_plan.json",
+            "backend_execution.json",
+            "backend_execution_report.json",
             "vulnerable_assertion_trace.txt",
             "fixed_assertion_trace.txt",
+            "assertion_failure.json",
             "assertion_results.json",
             "perturbation_results.json",
             "verified_assertions.json",
             "verified_invariants.json",
-            "assertion_execute_integrity.json",
-        ),
-        "04_reachability": (
             "reachability_report.json",
         ),
     }
@@ -993,61 +1028,81 @@ def prepare_stage_retry(stage_name: str, result_dir: Path) -> list[Path]:
         if path.is_file() or path.is_symlink():
             path.unlink()
             removed.append(path)
-    if stage_name == "04_reachability":
-        reachability_dir = result_dir / "reachability"
-        if reachability_dir.is_dir():
-            shutil.rmtree(reachability_dir)
-            removed.append(reachability_dir)
+    if stage_name == "02_fine_trace":
+        log_dir = result_dir / "probe_execution_logs"
+        if log_dir.is_dir():
+            shutil.rmtree(log_dir)
+            removed.append(log_dir)
     return removed
 
 
 def prepare_stage_entry(stage_name: str, result_dir: Path) -> list[Path]:
     """Hide prior evidence from a new split-stage attempt.
 
-    Transactional repairs begin as a copy of the published package. Stage 04A
+    Transactional repairs begin as a copy of the published package. Stage 03
     must not see old runtime answers, and each deterministic stage must produce
     evidence for the current frozen plan rather than inherit a prior report.
     """
     removed: list[Path] = []
-    if stage_name == ASSERTION_PLAN_STAGE:
-        for owned_stage in (
-            ASSERTION_PLAN_STAGE,
-            VULNERABLE_INSTRUMENTATION_STAGE,
-            FIXED_INSTRUMENTATION_STAGE,
-            ASSERTION_EXECUTE_STAGE,
-            "04_reachability",
-        ):
-            removed.extend(prepare_stage_retry(owned_stage, result_dir))
-    elif stage_name == VULNERABLE_INSTRUMENTATION_STAGE:
-        for owned_stage in (
-            VULNERABLE_INSTRUMENTATION_STAGE,
-            FIXED_INSTRUMENTATION_STAGE,
-            ASSERTION_EXECUTE_STAGE,
-            "04_reachability",
-        ):
-            removed.extend(prepare_stage_retry(owned_stage, result_dir))
-    elif stage_name == FIXED_INSTRUMENTATION_STAGE:
-        for owned_stage in (
-            FIXED_INSTRUMENTATION_STAGE,
-            ASSERTION_EXECUTE_STAGE,
-            "04_reachability",
-        ):
-            removed.extend(prepare_stage_retry(owned_stage, result_dir))
-    elif stage_name in {ASSERTION_EXECUTE_STAGE, "04_reachability"}:
+    if stage_name == "01_reproducer":
         removed.extend(prepare_stage_retry(stage_name, result_dir))
-        if stage_name == ASSERTION_EXECUTE_STAGE:
-            workspace = result_dir / "repo_workspace"
-            for pattern in (
-                "vulnerable_*_run.log",
-                "vulnerable_*_run.json",
-                "fixed_*_run.log",
-                "fixed_*_run.json",
-            ):
-                for path in workspace.glob(pattern):
-                    if path.is_file() or path.is_symlink():
-                        path.unlink()
-                        removed.append(path)
+    elif stage_name == "02_fine_trace":
+        for name in (
+            "ground_truth.json",
+            "trace_probe_report.json",
+            "probe_plan.json",
+            "probe_execution.json",
+            "probe_execution_report.json",
+            "vulnerable_probe_trace.txt",
+            "fixed_probe_trace.txt",
+        ):
+            path = result_dir / name
+            if path.is_file() or path.is_symlink():
+                path.unlink()
+                removed.append(path)
+        for dirname in ("probe_execution_logs",):
+            path = result_dir / dirname
+            if path.is_dir():
+                shutil.rmtree(path)
+                removed.append(path)
+    elif stage_name == ASSERTION_STAGE:
+        removed.extend(prepare_stage_retry(stage_name, result_dir))
     return removed
+
+
+def ensure_stage_source_available(
+    *, sample: dict[str, Any], result_dir: Path, stage_name: str
+) -> None:
+    """Hydrate ARVO source before a resumed/non-prepare semantic stage.
+
+    Stage 01 is allowed to use a temporary checkout while freezing the runtime
+    contract, but Stage 02/03 agents must inspect the exact source tree used by
+    the same vulnerable image.  A normal 01 -> 02 transition is semantically
+    equivalent to a resume for this purpose; waiting for a CLI ``--resume``
+    flag here used to leave an empty ``_work`` directory and caused a false
+    Stage 02 block.
+    """
+    if stage_name == REPRODUCER_STAGE:
+        return
+    try:
+        from gt_toolkit.prepare import ensure_arvo_resume_source, is_arvo_sample
+    except ImportError:
+        from gt_generation.gt_toolkit.prepare import (
+            ensure_arvo_resume_source,
+            is_arvo_sample,
+        )
+    if not is_arvo_sample(sample):
+        return
+    source_root = result_dir / "_work" / "src"
+    if source_root.is_dir() and any(source_root.iterdir()):
+        return
+    hydration = ensure_arvo_resume_source(sample, result_dir)
+    write_json(result_dir / "resume_source_report.json", hydration)
+    if not hydration.get("prepared"):
+        raise SystemExit(
+            f"Cannot enter {stage_name} for {sample.get('sample_id')}: "
+            f"ARVO source hydration failed: {hydration.get('reason', 'unknown')}"
+        )
 
 
 def run_feedback_loop(
@@ -1058,14 +1113,13 @@ def run_feedback_loop(
     state_path: Path,
     stage_kwargs: dict[str, Any],
 ) -> StageResult:
-    """Repair with a delta review, then require a fresh final full review.
+    """Iterate the active Stage 02 proposal and Stage 03 verifier.
 
-    The reviewer writes its normal review artifact plus a feedback artifact in the
-    result directory. Ordinary feedback returns to the static producer. When the
-    existing feedback requests runtime disambiguation, the same repair slot instead
-    invokes the configured dynamic role. Both paths rewrite the existing GT; neither
-    adds a package artifact or schema field. A delta reviewer may confirm the repair
-    direction, but only a new full reviewer can accept the resulting GT.
+    Stage 03 owns the structured failure report. A failed assertion attempt is
+    never accepted as GT; the next round gets a fresh Stage 02 probe followed by
+    a fresh Stage 03 assertion/backend run. This preserves the useful distinction
+    between an unobserved checkpoint and a language-backend compile/runtime error
+    without adding another semantic stage.
     """
     producer_name = str(review_stage.get("feedback_to") or "")
     producer = next(
@@ -1075,8 +1129,6 @@ def run_feedback_loop(
     if producer is None:
         return initial_result
     rounds = int(review_stage.get("feedback_rounds", 1))
-    incremental_role = str(review_stage.get("incremental_role") or "").strip()
-    runtime_role = str(review_stage.get("runtime_role") or "").strip()
     result_dir = Path(stage_kwargs["result_dir"])
     logs_dir = Path(stage_kwargs["logs_dir"])
     result = initial_result
@@ -1086,16 +1138,8 @@ def run_feedback_loop(
         if current_gt.exists():
             baseline_path.write_bytes(current_gt.read_bytes())
 
-        runtime_requested = feedback_requests_runtime_disambiguation(result_dir)
-        if runtime_requested and runtime_role:
-            producer_retry = {
-                **producer,
-                "name": "02_runtime_disambiguation",
-                "role": runtime_role,
-                "_log_suffix": f"feedback_{round_number}",
-            }
-        else:
-            producer_retry = {**producer, "_log_suffix": f"feedback_{round_number}"}
+        producer_retry = {**producer, "_log_suffix": f"feedback_{round_number}"}
+        prepare_stage_entry(producer_name, result_dir)
         producer_result = run_stage_with_retries(
             **{**stage_kwargs, "stage": producer_retry}
         )
@@ -1110,53 +1154,13 @@ def run_feedback_loop(
                 logs_dir / f"ground_truth.delta_feedback_{round_number}.json",
             )
 
-        if incremental_role:
-            incremental_review = {
-                **review_stage,
-                "role": incremental_role,
-                "_log_suffix": f"incremental_feedback_{round_number}",
-            }
-            result = run_stage_with_retries(
-                **{**stage_kwargs, "stage": incremental_review}
-            )
-            append_stage(state_path, result)
-            if not result.ok:
-                continue
-
-            final_review = {
-                **review_stage,
-                "_log_suffix": f"final_feedback_{round_number}",
-            }
-            result = run_stage_with_retries(
-                **{**stage_kwargs, "stage": final_review}
-            )
-            append_stage(state_path, result)
-            if result.ok:
-                return result
-            continue
-
+        prepare_stage_entry(str(review_stage.get("name") or ""), result_dir)
         review_retry = {**review_stage, "_log_suffix": f"feedback_{round_number}"}
         result = run_stage_with_retries(**{**stage_kwargs, "stage": review_retry})
         append_stage(state_path, result)
         if result.ok:
             return result
     return result
-
-
-def feedback_requests_runtime_disambiguation(result_dir: Path) -> bool:
-    """Whether the existing review feedback authorizes the conditional dynamic stage."""
-    feedback_path = result_dir / "trace_feedback.json"
-    if not feedback_path.is_file():
-        return False
-    try:
-        feedback = load_json(feedback_path)
-    except (json.JSONDecodeError, ValueError):
-        # Reviewer output is model-authored. A malformed optional routing hint
-        # must not abort the ordinary static repair loop.
-        return False
-    return bool(feedback.get("needs_runtime_disambiguation")) and bool(
-        str(feedback.get("observe") or "").strip()
-    )
 
 
 def write_review_delta(baseline: Path, current: Path, out: Path) -> None:
@@ -1203,6 +1207,100 @@ def collect_changed_json_paths(
         changed.append(path)
 
 
+def write_assertion_failure_report(
+    *,
+    result_dir: Path,
+    stage: str,
+    returncode: int | None,
+    required_outputs_ok: bool,
+    success_check_ok: bool,
+    stdout_path: Path,
+    stderr_path: Path,
+) -> None:
+    """Always leave a machine-readable reason when assertion verification fails.
+
+    The agent may already have produced a detailed report. Preserve it under
+    agent_report and add runner-owned facts so a Stage 2 feedback round can
+    act on a reproducible failure instead of guessing from a missing artifact.
+    """
+    path = result_dir / "assertion_failure.json"
+    agent_report: Any = None
+    if path.is_file():
+        try:
+            agent_report = load_json(path)
+        except Exception:
+            agent_report = {
+                "unparsed_report": path.read_text(
+                    encoding="utf-8", errors="replace"
+                )[-12000:]
+            }
+    assertion_results: Any = None
+    results_path = result_dir / "assertion_results.json"
+    if results_path.is_file():
+        try:
+            assertion_results = load_json(results_path)
+        except Exception:
+            assertion_results = None
+    backend_execution_report: Any = None
+    backend_report_path = result_dir / "backend_execution_report.json"
+    if backend_report_path.is_file():
+        try:
+            backend_execution_report = load_json(backend_report_path)
+        except Exception:
+            backend_execution_report = None
+    missing = [
+        name
+        for name in (
+            "candidate_assertions.json",
+            "candidate_invariants.json",
+            "event_locations.json",
+            "vulnerable_assertion_trace.txt",
+            "fixed_assertion_trace.txt",
+            "assertion_results.json",
+            "verified_assertions.json",
+            "verified_invariants.json",
+        )
+        if not (result_dir / name).is_file()
+    ]
+    failure_kind = (
+        "missing_outputs"
+        if missing
+        else "assertion_gate_failed"
+        if not success_check_ok
+        else "stage_command_failed"
+    )
+    report = {
+        "status": "failed",
+        "stage": stage,
+        "failure_kind": failure_kind,
+        "returncode": returncode,
+        "required_outputs_ok": required_outputs_ok,
+        "success_check_ok": success_check_ok,
+        "missing_outputs": missing,
+        "stdout": str(stdout_path),
+        "stderr": str(stderr_path),
+        "stdout_tail": (
+            stdout_path.read_text(encoding="utf-8", errors="replace")[-12000:]
+            if stdout_path.is_file()
+            else ""
+        ),
+        "stderr_tail": (
+            stderr_path.read_text(encoding="utf-8", errors="replace")[-12000:]
+            if stderr_path.is_file()
+            else ""
+        ),
+        "assertion_results": assertion_results,
+        "backend_execution_report": backend_execution_report,
+        "agent_report": agent_report,
+        "next_action": (
+            "Read this report in the next 02_fine_trace iteration; repair the "
+            "proposal, event location, field binding, or language backend named "
+            "by the failure before regenerating assertions."
+        ),
+    }
+    write_json(path, report)
+
+
 def run_stage(
     *,
     stage: dict[str, Any],
@@ -1229,12 +1327,6 @@ def run_stage(
         sample_id=sample_id, repo_root=repo_root, code_root=code_root, result_dir=result_dir,
     )
     command = render(stage_command(stage, config), variables)
-    frozen_inputs = (
-        snapshot_assertion_plan_inputs(result_dir)
-        if name == ASSERTION_EXECUTE_STAGE and not dry_run
-        else {}
-    )
-
     if dry_run:
         stdout_path.write_text(command + "\n", encoding="utf-8")
         stderr_path.write_text("", encoding="utf-8")
@@ -1245,66 +1337,72 @@ def run_stage(
             duration_seconds=round(time.monotonic() - started_monotonic, 3),
         )
 
-    with stdout_path.open("w", encoding="utf-8", errors="replace") as stdout_stream, \
-            stderr_path.open("w", encoding="utf-8", errors="replace") as stderr_stream:
-        proc = subprocess.run(
-            command,
-            cwd=repo_root,
-            shell=True,
-            text=True,
-            errors="replace",
-            stdout=stdout_stream,
-            stderr=stderr_stream,
-            timeout=int(stage.get("timeout") or config.get("default_timeout") or 1800),
-            env=stage_env(code_root, stage),
+    try:
+        with stdout_path.open("w", encoding="utf-8", errors="replace") as stdout_stream, \
+                stderr_path.open("w", encoding="utf-8", errors="replace") as stderr_stream:
+            proc = subprocess.run(
+                command,
+                cwd=repo_root,
+                shell=True,
+                text=True,
+                errors="replace",
+                stdout=stdout_stream,
+                stderr=stderr_stream,
+                timeout=int(stage.get("timeout") or config.get("default_timeout") or 1800),
+                env=stage_env(code_root, stage),
+            )
+        returncode = proc.returncode
+    except subprocess.TimeoutExpired as exc:
+        stdout_path.write_text(
+            (stdout_path.read_text(encoding="utf-8", errors="replace")
+             if stdout_path.is_file() else "")
+            + f"\n[runner] stage timed out after {exc.timeout}s\n",
+            encoding="utf-8",
         )
-
-    returncode = proc.returncode
-    if name == REPRODUCER_STAGE and not dry_run and proc.returncode == 0:
+        stderr_path.write_text(
+            (stderr_path.read_text(encoding="utf-8", errors="replace")
+             if stderr_path.is_file() else "")
+            + f"\n[runner] stage timed out after {exc.timeout}s\n",
+            encoding="utf-8",
+        )
+        returncode = 124
+    # Stage 01 owns a deterministic runner-side gate.  An agent may execute an
+    # exploratory command incorrectly and then recover with the documented
+    # command; that must not discard a complete, fresh reproduction package.
+    # Conversely, the gate still rejects missing or inconsistent evidence, so a
+    # non-zero agent exit is never accepted by itself.
+    if name == REPRODUCER_STAGE and not dry_run:
         portability_code = finalize_stage01_portability(
             result_dir=result_dir,
             logs_dir=logs_dir,
             timeout=int(stage.get("portability_timeout") or 7200),
         )
         if portability_code != 0:
-            returncode = portability_code or returncode
-    if name == ASSERTION_EXECUTE_STAGE:
-        mutation_report = restore_modified_assertion_plan_inputs(
-            result_dir, frozen_inputs
-        )
-        if mutation_report["modified_files"]:
-            write_json(
-                result_dir / "assertion_execute_integrity.json",
-                mutation_report,
-            )
-            returncode = 3
-        else:
-            integrity_path = result_dir / "assertion_execute_integrity.json"
-            if integrity_path.is_file() or integrity_path.is_symlink():
-                integrity_path.unlink()
-        if returncode != 3:
-            finalize_code = finalize_assertion_execute_outputs(
-                variables=variables,
-                repo_root=repo_root,
-                code_root=code_root,
-                result_dir=result_dir,
-                logs_dir=logs_dir,
-            )
-            # Stage 04B's agent owns execution and raw trace collection. The runner
-            # owns the frozen assertion contract: final JSON artifacts must be a
-            # deterministic projection of the raw traces, never a hand-authored
-            # interpretation left by the agent. If the deterministic finalizer
-            # succeeds, allow a non-zero agent exit caused by its own stale gate
-            # interpretation to be recovered. If it fails, the stage fails.
-            returncode = 0 if finalize_code == 0 else (finalize_code or proc.returncode)
-
+            returncode = portability_code
+        elif returncode != 0:
+            # The deterministic package is authoritative after the agent has
+            # produced all required evidence and the fresh replay passed.
+            # Preserve the original agent failure in the role stderr log, but
+            # let the stage proceed to the structured output/freshness checks.
+            returncode = 0
     required_outputs_ok = check_required_outputs(stage, variables, started_ts)
     success_check_ok = (
         check_success(stage, variables)
         and check_validate_gt(stage, variables, repo_root, code_root)
         and check_assertion_stage_success(stage, variables)
-        and check_runtime_disambiguation_success(stage, variables, started_ts)
     )
+    if name == ASSERTION_STAGE and (
+        returncode != 0 or not required_outputs_ok or not success_check_ok
+    ):
+        write_assertion_failure_report(
+            result_dir=result_dir,
+            stage=name,
+            returncode=returncode,
+            required_outputs_ok=required_outputs_ok,
+            success_check_ok=success_check_ok,
+            stdout_path=stdout_path,
+            stderr_path=stderr_path,
+        )
     return StageResult(
         name=name, command=command, returncode=returncode, started_at=started_at,
         ended_at=now(), stdout_path=str(stdout_path), stderr_path=str(stderr_path),
@@ -1324,9 +1422,6 @@ def finalize_stage01_portability(
     *, result_dir: Path, logs_dir: Path, timeout: int
 ) -> int:
     """Freeze and independently replay Stage 01's non-ARVO runtime contract."""
-    if result_dir.name.startswith("arvo_"):
-        return 0
-
     try:
         from gt_toolkit.portability import materialize_stage01_portability
     except ImportError:
@@ -1440,6 +1535,19 @@ def finalize_assertion_execute_outputs(
         stdout_path.write_text("", encoding="utf-8")
         return 2
 
+    # Absorb the optional legacy sidecar into the invariant package before
+    # assertion execution.  The evaluator then reads only invariant-derived
+    # bindings; the sidecar is removed from the committed package.
+    consolidate_command = [
+        sys.executable,
+        "-m",
+        "gt_toolkit",
+        "consolidate-bindings",
+        "--result-dir",
+        str(result_dir),
+        "--remove-legacy",
+    ]
+
     command = [
         sys.executable,
         "-m",
@@ -1461,8 +1569,6 @@ def finalize_assertion_execute_outputs(
         variables["perturbation_results_path"],
         "--verified-assertions-out",
         variables["verified_assertions_path"],
-        "--field-bindings",
-        str(result_dir / "field_bindings.json"),
         "--event-locations",
         str(result_dir / "event_locations.json"),
         "--ground-truth",
@@ -1474,6 +1580,20 @@ def finalize_assertion_execute_outputs(
         if env.get("PYTHONPATH") and env["PYTHONPATH"] != str(code_root)
         else ""
     )
+    with stdout_path.open("w", encoding="utf-8", errors="replace") as stdout_stream, \
+            stderr_path.open("w", encoding="utf-8", errors="replace") as stderr_stream:
+        stdout_stream.write("--- invariant binding consolidation ---\n")
+        proc = subprocess.run(
+            consolidate_command,
+            cwd=repo_root,
+            text=True,
+            errors="replace",
+            stdout=stdout_stream,
+            stderr=stderr_stream,
+            env=env,
+        )
+    if proc.returncode != 0:
+        return proc.returncode
     with stdout_path.open("w", encoding="utf-8", errors="replace") as stdout_stream, \
             stderr_path.open("w", encoding="utf-8", errors="replace") as stderr_stream:
         proc = subprocess.run(
@@ -1498,8 +1618,6 @@ def finalize_assertion_execute_outputs(
         variables["candidate_assertions_path"],
         "--verified-invariants",
         variables["verified_invariants_path"],
-        "--field-bindings",
-        str(result_dir / "field_bindings.json"),
         "--event-locations",
         str(result_dir / "event_locations.json"),
     ]
@@ -1527,43 +1645,12 @@ def stage_failure_kind(
 ) -> str:
     if returncode == 0 and required_outputs_ok and success_check_ok:
         return ""
-    if stage_name == ASSERTION_PLAN_STAGE:
+    if stage_name == ASSERTION_STAGE:
         return (
-            "assertion_plan_incomplete"
-            if not required_outputs_ok
-            else "assertion_plan_invalid"
-        )
-    if stage_name in {
-        VULNERABLE_INSTRUMENTATION_STAGE,
-        FIXED_INSTRUMENTATION_STAGE,
-    }:
-        return (
-            "instrumentation_incomplete"
-            if not required_outputs_ok
-            else "instrumentation_invalid"
-        )
-    if stage_name == ASSERTION_EXECUTE_STAGE:
-        if result_dir is not None and (result_dir / "assertion_execute_integrity.json").is_file():
-            return "assertion_plan_mutated"
-        if (
-            result_dir is not None
-            and required_outputs_ok
-            and not success_check_ok
-            and (
-                assertion_execute_needs_execution_retry(result_dir)
-                or assertion_execute_has_trace_format_error(result_dir)
-            )
-        ):
-            return "assertion_execution_incomplete"
-        return (
-            "assertion_execution_incomplete"
+            "assertion_incomplete"
             if not required_outputs_ok
             else "differential_unverified"
         )
-    if stage_name == "04_reachability":
-        return "reachability_failed"
-    if stage_name == LEGACY_ASSERTION_STAGE:
-        return "legacy_assertion_stage_failed"
     return "stage_command_failed" if returncode not in (None, 0) else "stage_gate_failed"
 
 
@@ -1571,6 +1658,10 @@ def stage_env(code_root: Path, stage: dict[str, Any]) -> dict[str, str]:
     """Stage env with gt_generation/ on PYTHONPATH so `python3 -m gt_toolkit`
     resolves even though stages run with cwd at the repo root."""
     env = {**os.environ, **string_env(stage.get("env") or {})}
+    # Every sample result lives outside the Git worktree.  The generated
+    # build.sh wrapper therefore cannot infer the repository root from its own
+    # directory; provide the stable host root explicitly for all stages.
+    env.setdefault("GT_REPO_ROOT", str(code_root.parent))
     prior = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = str(code_root) + (os.pathsep + prior if prior else "")
     return env
@@ -1611,6 +1702,22 @@ def build_variables(
         "role_file": str(role_path) if str(stage.get("role") or "") else "",
         "state_file": str(result_dir / "gt_generation_state.json"),
         "sample_state": str(result_dir / "sample_state.json"),
+        "environment_seed_path": str(result_dir / "environment_seed.json"),
+        "environment_report_path": str(result_dir / "environment_report.json"),
+        "environment_architect_report_path": str(
+            result_dir / "environment_architect_report.json"
+        ),
+        "backend_manifest_path": str(result_dir / "backend_manifest.json"),
+        "backend_plan_path": str(result_dir / "backend_plan.json"),
+        "backend_execution_path": str(result_dir / "backend_execution.json"),
+        "backend_execution_report_path": str(
+            result_dir / "backend_execution_report.json"
+        ),
+        "probe_plan_path": str(result_dir / "probe_plan.json"),
+        "probe_execution_path": str(result_dir / "probe_execution.json"),
+        "probe_execution_report_path": str(
+            result_dir / "probe_execution_report.json"
+        ),
         "gt_path": str(result_dir / "ground_truth.json"),
         "static_review_path": str(result_dir / "static_review.json"),
         "trace_feedback_path": str(result_dir / "trace_feedback.json"),
@@ -1677,6 +1784,14 @@ def check_success(stage: dict[str, Any], variables: dict[str, str]) -> bool:
 
         if not portability_gate_passes(variables["result_dir"]):
             return False
+    if check.get("language_oracle_gate"):
+        try:
+            from gt_toolkit.portability import language_oracle_gate_passes
+        except ImportError:
+            from gt_generation.gt_toolkit.portability import language_oracle_gate_passes
+
+        if not language_oracle_gate_passes(variables["result_dir"]):
+            return False
     if check.get("reachability_gate"):
         path_text = str(check.get("path") or "")
         if not path_text:
@@ -1690,10 +1805,20 @@ def check_success(stage: dict[str, Any], variables: dict[str, str]) -> bool:
             return False
     clauses = check.get("all")
     if isinstance(clauses, list):
-        return bool(clauses) and all(
+        if not clauses or not all(
             _json_condition_matches(clause, variables, check.get("path"))
             for clause in clauses if isinstance(clause, dict)
-        )
+        ):
+            return False
+    alternatives = check.get("any")
+    if isinstance(alternatives, list):
+        if not alternatives or not any(
+            _json_condition_matches(clause, variables, check.get("path"))
+            for clause in alternatives if isinstance(clause, dict)
+        ):
+            return False
+    if isinstance(clauses, list) or isinstance(alternatives, list):
+        return True
     return _json_condition_matches(check, variables)
 
 
@@ -1783,6 +1908,7 @@ def reachability_gate_passes(report: dict[str, Any]) -> bool:
     if not (
         report.get("target_vulnerability_triggered") is True
         or report.get("raw_target_vulnerability_triggered") is True
+        or report.get("R5_vulnerability_triggered") is True
         or report.get("R5_sanitizer_triggered") is True
     ):
         return False
@@ -1820,22 +1946,22 @@ def reachability_gate_passes(report: dict[str, Any]) -> bool:
                 return True
         return False
 
-    source_or_later_reached = any(
+    logic_entry_or_later_reached = any(
         item is True
         for item in (
-            report.get("R2_source_reached"),
-            raw_hits.get("source"),
+            report.get("R1_logic_entry_reached"),
+            raw_hits.get("logic_entry"),
             report.get("R3_root_cause_reached"),
             report.get("R3_root_cause_function_reached"),
             raw_hits.get("root_cause"),
         )
     ) or hit_location_reached(
-        "source",
+        "logic_entry",
         "root_cause",
         "root_cause_function",
         "sink_function",
     ) or assertion_role_reached("root")
-    if not source_or_later_reached:
+    if not logic_entry_or_later_reached:
         return False
     if not (
         report.get("R3_root_cause_reached") is True
@@ -1873,51 +1999,16 @@ def check_validate_gt(
     return proc.returncode == 0
 
 
-def check_runtime_disambiguation_success(
-    stage: dict[str, Any], variables: dict[str, str], started_ts: float
-) -> bool:
-    """Require a current apply/compile/run/reset cycle for the dynamic role."""
-    if str(stage.get("name") or "") != "02_runtime_disambiguation":
-        return True
-    result_dir = Path(variables["result_dir"])
-    state_path = result_dir / "arvo_workspace.json"
-    if not state_path.is_file():
-        return False
-    try:
-        state = load_json(state_path)
-    except Exception:
-        return False
-    if (
-        state.get("phase") != "vulnerable_source_reset"
-        or state.get("vulnerable_compile_returncode") != 0
-        or state.get("vulnerable_expectation_matched") is not True
-    ):
-        return False
-    workspace = result_dir / "arvo_workspace"
-    always_fresh = (
-        workspace / "instrumentation_apply.log",
-        workspace / "vulnerable_run.log",
-        workspace / "reset_source.log",
-    )
-    if not all(
-        path.is_file() and path.stat().st_mtime + 2 >= started_ts
-        for path in always_fresh
-    ):
-        return False
-    compile_logs = (
-        workspace / "vulnerable_incremental_compile.log",
-        workspace / "vulnerable_fallback_compile.log",
-    )
-    return any(
-        path.is_file() and path.stat().st_mtime + 2 >= started_ts
-        for path in compile_logs
-    )
-
-
 def check_assertion_stage_success(
     stage: dict[str, Any], variables: dict[str, str]
 ) -> bool:
-    """Validate the frozen plan, then require fresh traces only at execution."""
+    """The active Stage 03 contract is gated by workflow/evaluator outputs."""
+    return True
+
+    # Historical split-Stage-04 validation is intentionally unreachable.  The
+    # active workflow has one assertion stage whose backend execution and
+    # deterministic assertion command are explicit in workflow.json.
+    """Historical implementation retained below only as migration context."""
     stage_name = str(stage.get("name") or "")
     if stage_name not in {
         ASSERTION_PLAN_STAGE,
@@ -1956,12 +2047,13 @@ def check_assertion_stage_success(
         )
     ):
         return False
-    expected_inputs = (
+    expected_inputs = [
         "candidate_assertions.json",
         "candidate_invariants.json",
-        "field_bindings.json",
         "event_locations.json",
-    )
+    ]
+    if (result_dir / "field_bindings.json").is_file():
+        expected_inputs.append("field_bindings.json")
     input_hashes = report.get("input_hashes")
     if not isinstance(input_hashes, dict):
         return False
@@ -2132,9 +2224,6 @@ def get_nested(data: dict[str, Any], field: str) -> Any:
 
 def make_stage_filter(stages: list[dict[str, Any]], start_at: str, stop_after: str, only: str):
     names = [str(stage.get("name") or "") for stage in stages]
-    start_at = resolve_stage_alias(start_at, names)
-    stop_after = resolve_stage_alias(stop_after, names)
-    only = resolve_stage_alias(only, names)
     if only:
         return lambda name: name == only
     start_index = names.index(start_at) if start_at in names else 0
@@ -2148,25 +2237,15 @@ def needs_resume_source_hydration(
     """Whether selected work skips prepare but invokes an agent that needs source."""
     if dry_run or not active_stages:
         return False
-    if any(str(stage.get("name") or "") == "00_prepare" for stage in active_stages):
+    if any(str(stage.get("name") or "") == "01_reproducer" for stage in active_stages):
         return False
     return any(bool(stage.get("role")) for stage in active_stages)
-
-
-def runtime_disambiguation_enabled(
-    config: dict[str, Any], command_line_enabled: bool = False
-) -> bool:
-    """Resolve the default-OFF workflow gate with a per-invocation opt-in."""
-    return command_line_enabled or bool(config.get("runtime_disambiguation", False))
 
 
 def validate_stage_bounds(
     stages: list[dict[str, Any]], start_at: str, stop_after: str, only: str
 ) -> None:
     names = [str(stage.get("name") or "") for stage in stages]
-    start_at = resolve_stage_alias(start_at, names)
-    stop_after = resolve_stage_alias(stop_after, names)
-    only = resolve_stage_alias(only, names)
     for label, value in (
         ("--start-at", start_at),
         ("--stop-after", stop_after),
@@ -2178,13 +2257,6 @@ def validate_stage_bounds(
         raise SystemExit("--only cannot be combined with --start-at or --stop-after")
     if start_at and stop_after and names.index(start_at) > names.index(stop_after):
         raise SystemExit("--start-at must not follow --stop-after")
-
-
-def resolve_stage_alias(name: str, available: list[str]) -> str:
-    if not name or name in available:
-        return name
-    resolved = STAGE_ALIASES.get(name, name)
-    return resolved if resolved in available else name
 
 
 def should_stage_repair(

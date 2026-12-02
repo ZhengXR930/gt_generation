@@ -12,6 +12,7 @@ from reward_framework.distillation.skill_packet import (
     is_stage_packet,
     read_lessons,
     targets_for_packet,
+    validate_packet,
 )
 
 
@@ -223,6 +224,7 @@ def compile_modular_lessons_for_agent(packet: Path) -> dict[str, bool]:
 def _validate_source_packet(packet: Path) -> None:
     if not packet.is_dir():
         raise FileNotFoundError(f"missing skill packet: {packet}")
+    validate_packet(packet)
     if is_stage_packet(packet) and (packet / "helpers").exists():
         raise ValueError("five-stage packets must contain only stage skills, not agent-facing helpers")
     specs = packet_specs(packet)

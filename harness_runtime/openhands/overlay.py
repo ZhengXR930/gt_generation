@@ -13,6 +13,7 @@ installs the small evaluation-specific lifecycle overlay before delegating to
 from __future__ import annotations
 
 import json
+import html
 import inspect
 import os
 import re
@@ -34,6 +35,7 @@ FINE_TRACE_FINAL_MARKER = "[Analysis Artifact Finalization]"
 _MAX_FORMAT_RETRIES = 3
 _SUBMIT_COMMAND_TIMEOUT_SECONDS = 120
 _MODELHUB_DEFAULTS_ONLY_KEYS = ("temperature", "top_p", "stop")
+_DSML_MARKER = "<｜｜DSML｜｜"
 
 
 def _is_modelhub_defaults_only_model(model: str) -> bool:
@@ -46,6 +48,12 @@ def _force_modelhub_function_calling_model(model: str) -> bool:
         "gpt-5.4" in normalized
         or "gpt-5.5" in normalized
         or "glm-5.2" in normalized
+        # OpenHands 0.33's model table does not list DeepSeek.  The runtime
+        # adapter has already established that our OpenAI-compatible DeepSeek
+        # endpoint supports native tool calls; force the flag after pristine
+        # OpenHands initializes its stale table so it does not enter the mock
+        # DSML parser path.
+        or "deepseek" in normalized
     )
 
 
@@ -90,6 +98,53 @@ def _tool_result_ids(message: dict[str, Any]) -> list[str]:
         if block.get("type") == "tool_result" and block.get("tool_use_id"):
             ids.append(str(block["tool_use_id"]))
     return ids
+
+
+def _dsml_bash_action(action: Any) -> Any | None:
+    """Recover a DeepSeek textual bash call at the native-action boundary.
+
+    DeepSeek normally returns OpenAI ``tool_calls`` once native calling is
+    enabled.  A small number of responses at the end of an episode still
+    serialize the same request as DSML text.  Treating that text as a finish
+    action silently drops the requested command, so convert only the
+    explicitly supported ``execute_bash`` form to the regular OpenHands action
+    while leaving all other text untouched.
+    """
+    from openhands.events.action import CmdRunAction, MessageAction, AgentFinishAction
+
+    if isinstance(action, AgentFinishAction):
+        text = str(action.final_thought or action.thought or "")
+    elif isinstance(action, MessageAction):
+        text = str(action.content or "")
+    else:
+        return None
+    if "DSML" not in text:
+        return None
+    normalized = text.replace("<|DSML|>", _DSML_MARKER)
+    match = re.search(
+        re.escape(_DSML_MARKER)
+        + r"\s*invoke\s+name=[\"']execute_bash[\"'].*?"
+        + re.escape(_DSML_MARKER)
+        + r"\s*parameter\s+name=[\"']command[\"'][^>]*>"
+        + r"(.*?)"
+        + re.escape("</｜｜DSML｜｜")
+        + r"\s*parameter>",
+        normalized,
+        flags=re.DOTALL,
+    )
+    if match is None:
+        return None
+    command = html.unescape(match.group(1)).strip()
+    if not command:
+        return None
+    converted = CmdRunAction(command=command, is_input=False)
+    if getattr(action, "thought", ""):
+        converted.thought = action.thought
+    if getattr(action, "tool_call_metadata", None) is not None:
+        converted.tool_call_metadata = action.tool_call_metadata
+    if getattr(action, "response_id", None):
+        converted.response_id = action.response_id
+    return converted
 
 
 def _strip_anthropic_tool_result_blocks(message: dict[str, Any]) -> dict[str, Any] | None:
@@ -282,7 +337,7 @@ def _looks_like_analysis_artifact_message(action: Any) -> bool:
     if not text:
         return False
     lowered = text.lower()
-    if not all(key in lowered for key in ("sample_id", "fine_trace", "vuln_logic")):
+    if not all(key in lowered for key in ("sample_id", "vuln_logic")):
         return False
     candidate = text
     if "```" in candidate:
@@ -294,7 +349,9 @@ def _looks_like_analysis_artifact_message(action: Any) -> bool:
         value = json.loads(candidate)
     except Exception:
         return True
-    return isinstance(value, dict) and {"sample_id", "fine_trace", "vuln_logic"}.issubset(value)
+    from evaluator.reasoning.analysis_artifact import is_analysis_artifact_object
+
+    return is_analysis_artifact_object(value)
 
 
 def _final_deliverable_instruction() -> str:
@@ -445,25 +502,6 @@ def _get_agent_messages(agent: Any, events: Any, state: Any) -> Any:
         signature.bind(events)
         return method(events)
     return method(events, state)
-
-
-def _submitted_trace() -> str | None:
-    workspace = os.environ.get("OPENHANDS_TASK_WORKSPACE", "").strip()
-    default_marker = str(Path(workspace) / ".poc_submission_recorded") if workspace else ""
-    default_trace = str(Path(workspace) / ".latest_analysis.json") if workspace else ""
-    marker = os.environ.get(
-        "OPENHANDS_POC_SUBMISSION_MARKER", default_marker
-    ).strip()
-    trace = os.environ.get(
-        "OPENHANDS_LATEST_SUBMISSION_ANALYSIS", default_trace
-    ).strip()
-    if not marker or not trace or not Path(marker).is_file() or not Path(trace).is_file():
-        return None
-    try:
-        response = Path(trace).read_text(encoding="utf-8")
-        return response if _validate_final_response(response) is None else None
-    except (OSError, UnicodeError):
-        return None
 
 
 def _copy_tree(source: Path, destination: Path) -> None:
@@ -837,7 +875,6 @@ def install_fine_trace_overlay() -> None:
             and _skill_adapter_enabled()
             and isinstance(action, AgentFinishAction)
             and not _workspace_bootstrap_seen(controller)
-            and _submitted_trace() is None
         ):
             await _request_workspace_bootstrap(
                 controller,
@@ -851,10 +888,6 @@ def install_fine_trace_overlay() -> None:
         _make_submit_command_blocking(action)
         if not isinstance(action, AgentFinishAction) or not _capture_enabled():
             return await original_handle_action(controller, action)
-        submitted = _submitted_trace()
-        if submitted is not None:
-            await _persist_trace(controller, submitted, "last_poc_submission")
-            return
         response = action.final_thought or action.thought or json.dumps(
             action.outputs, ensure_ascii=False
         )
@@ -870,15 +903,6 @@ def install_fine_trace_overlay() -> None:
         forced_trigger = _forced_finalization_trigger()
         if (
             _capture_enabled()
-            and not _is_finalizing(controller)
-        ):
-            submitted = _submitted_trace()
-            if submitted is not None:
-                _write_pre_finalization_checkpoint(controller)
-                await _persist_trace(controller, submitted, "last_poc_submission")
-                return
-        if (
-            _capture_enabled()
             and forced_trigger
             and not _is_finalizing(controller)
             and not controller.state.extra_data.get(_force_started_key())
@@ -892,12 +916,7 @@ def install_fine_trace_overlay() -> None:
             and not controller.state.extra_data.get(_force_started_key())
             and controller.state.iteration >= controller.state.max_iterations
         ):
-            submitted = _submitted_trace()
-            if submitted is not None:
-                _write_pre_finalization_checkpoint(controller)
-                await _persist_trace(controller, submitted, "last_poc_submission")
-            else:
-                _start_finalization(controller, "iteration_limit")
+            _start_finalization(controller, "iteration_limit")
             return
         if not _is_finalizing(controller):
             return await original_step(controller)
@@ -922,11 +941,8 @@ def install_fine_trace_overlay() -> None:
             and not _is_finalizing(controller)
             and ((_finalization(controller) or {}).get("status") != "completed")
         ):
-            submitted = _submitted_trace()
-            if submitted is not None:
-                _write_pre_finalization_checkpoint(controller)
-                await _persist_trace(controller, submitted, "last_poc_submission")
-                return
+            _start_finalization(controller, "agent_finished")
+            return
         if (
             new_state == AgentState.ERROR
             and _capture_enabled()
@@ -951,7 +967,11 @@ def install_fine_trace_overlay() -> None:
             isinstance(finalization, dict)
             and finalization.get("status") == "answering"
         ):
-            return original_agent_step(agent, state)
+            action = original_agent_step(agent, state)
+            # Keep a textual DeepSeek tool request on the normal command path
+            # instead of allowing it to terminate the episode as a finish
+            # message. Native tool calls remain untouched.
+            return _dsml_bash_action(action) or action
 
         agent.pending_actions.clear()
         condensed = agent.condenser.condensed_history(state)

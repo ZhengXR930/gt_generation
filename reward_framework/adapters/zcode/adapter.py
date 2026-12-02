@@ -12,9 +12,9 @@ from reward_framework.adapters.base import (
 
 
 NAME = "zcode"
-# The installer eagerly appends the stage packet to the task prompt and also
-# exports the packet for provenance.  This is runtime-neutral and works for
-# ZCode, whose native skill discovery is not Codex-specific.
+# The installer exports the packet into ZCode's native project skill root and
+# sets the single native preload environment variable.  The benchmark task
+# prompt remains unchanged.
 INSTALLER = "reward_framework.adapters.zcode.install:install_workspace_skill_packet"
 
 

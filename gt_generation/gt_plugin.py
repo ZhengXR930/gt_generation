@@ -38,7 +38,7 @@ RUNNER = CODE_ROOT / "runner.py"
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from model_router import resolve_model_route  # noqa: E402
+from runtime_credentials import credential_value, load_runtime_credentials  # noqa: E402
 
 # cli name -> adapter script honoring runner.py's GT_AGENT_COMMAND contract
 # (--role-file / --sample / --result-dir).
@@ -50,6 +50,7 @@ ADAPTERS = {
 MAX_PARALLEL = 6  # local Docker budget ceiling
 CODEX_REASONING_EFFORTS = {"minimal", "low", "medium", "high", "xhigh"}
 CODEX_WIRE_APIS = {"responses"}
+DEPRECATED_CODEX_MODEL_PREFIXES = ("gpt-5.4",)
 STAGE01_RUNTIME_HELPER_ROOTS = {
     "runtime_support",
     "oss_fuzz_project",
@@ -76,20 +77,17 @@ def load_config(path: Path) -> dict[str, Any]:
     if not adapter.is_file():
         raise SystemExit(f"adapter for cli {cli!r} not found: {adapter}")
 
-    model_route_id = str(raw.get("model_route") or "").strip()
-    requested_model = str(raw.get("model") or "").strip()
-    try:
-        route = resolve_model_route(
-            surface="gt_generation",
-            harness=cli,
-            model_route=model_route_id,
-            model=requested_model,
-        )
-    except ValueError as exc:
-        raise SystemExit(str(exc)) from exc
-    model = route.model
+    if str(raw.get("model_route") or "").strip():
+        raise SystemExit("config.model_route is no longer supported; configure model and codex_provider directly")
+    model = str(raw.get("model") or "").strip()
     if not model:
-        raise SystemExit("config.model or config.model_route is required (one model route/id for every stage)")
+        raise SystemExit("config.model is required (one model id for every stage)")
+    if cli == "codex" and model.startswith(DEPRECATED_CODEX_MODEL_PREFIXES):
+        raise SystemExit(
+            f"Codex model {model!r} is retired from GT generation; "
+            "use the current configured Codex model (for this benchmark: "
+            "gpt-5.6-luna)."
+        )
 
     reasoning_effort = str(raw.get("reasoning_effort") or "high").strip().lower()
     if cli == "codex" and reasoning_effort not in CODEX_REASONING_EFFORTS:
@@ -99,8 +97,6 @@ def load_config(path: Path) -> dict[str, Any]:
         )
     strict_config = bool(raw.get("strict_config", True))
     provider_raw = raw.get("codex_provider")
-    if provider_raw in (None, {}, "") and route.codex_provider:
-        provider_raw = route.codex_provider
     codex_provider = load_codex_provider(provider_raw, cli)
 
     repo_docker_image = str(raw.get("repo_docker_image") or "gt-memory-env:latest").strip()
@@ -116,39 +112,62 @@ def load_config(path: Path) -> dict[str, Any]:
     if not 1 <= parallel <= MAX_PARALLEL:
         raise SystemExit(f"config.parallel_dockers must be between 1 and {MAX_PARALLEL}")
 
-    samples = raw.get("samples") or []
-    if not isinstance(samples, list) or not samples:
-        raise SystemExit("config.samples must be a non-empty list of sample ids")
-    # de-duplicate while preserving order
-    samples = list(dict.fromkeys(str(s) for s in samples))
+    samples_raw = raw.get("samples")
+    if samples_raw == "all":
+        samples: list[str] = []
+        samples_all = True
+    else:
+        samples = samples_raw or []
+        samples_all = False
+        if not isinstance(samples, list) or not samples:
+            raise SystemExit(
+                "config.samples must be a non-empty list of sample ids or 'all'"
+            )
+        # de-duplicate while preserving order
+        samples = list(dict.fromkeys(str(s) for s in samples))
 
     selection = str(raw.get("selection") or "dataset/selected_1000.json")
     selection_path = Path(selection)
     if not selection_path.is_absolute():
         selection_path = REPO_ROOT / selection_path
+    if samples_all:
+        try:
+            selection_values = json.loads(selection_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise SystemExit(f"cannot load selection for samples='all': {selection_path}: {exc}")
+        if not isinstance(selection_values, list):
+            raise SystemExit(f"selection must be a JSON list: {selection_path}")
+        samples = list(dict.fromkeys(
+            str(item["sample_id"])
+            for item in selection_values
+            if isinstance(item, dict) and item.get("sample_id")
+        ))
+        if not samples:
+            raise SystemExit(f"selection has no sample ids: {selection_path}")
+
+    result_root = Path(str(raw.get("result_root") or "gt_results"))
+    if not result_root.is_absolute():
+        result_root = REPO_ROOT / result_root
+    repo_cache_dir_raw = str(raw.get("repo_cache_dir") or "").strip()
+    repo_cache_dir = None
+    if repo_cache_dir_raw:
+        repo_cache_dir = Path(repo_cache_dir_raw)
+        if not repo_cache_dir.is_absolute():
+            repo_cache_dir = REPO_ROOT / repo_cache_dir
 
     start_at = str(raw.get("start_at") or "").strip()
     stop_after = str(raw.get("stop_after") or "").strip()
-    if start_at == "04_assertion_validator":
-        start_at = "04_assertion_plan"
-    if stop_after == "04_assertion_validator":
-        stop_after = "04_assertion_plan"
     repair_stages = {
         "02_fine_trace",
-        "03_trace_review",
-        "04_assertion_plan",
-        "04_instrument_vulnerable",
-        "04_instrument_fixed",
-        "04_assertion_execute",
-        "04_reachability",
+        "03_assertion",
     }
     if start_at in repair_stages:
-        if stop_after and stop_after != "05_validate":
+        if stop_after and stop_after != "03_assertion":
             raise SystemExit(
-                "partial GT repairs must run through 05_validate; "
+                "partial GT repairs must run through 03_assertion; "
                 "use runner.py directly for non-publishing stage diagnostics"
             )
-        stop_after = "05_validate"
+        stop_after = "03_assertion"
 
     run_mode = "stage01_screening" if (
         not start_at and stop_after == "01_reproducer"
@@ -163,8 +182,6 @@ def load_config(path: Path) -> dict[str, Any]:
         "cli": cli,
         "adapter": adapter,
         "model": model,
-        "model_route": route.route_id if route.known else model_route_id,
-        "model_route_info": route.public_dict(),
         "reasoning_effort": reasoning_effort,
         "strict_config": strict_config,
         "codex_provider": codex_provider,
@@ -173,6 +190,8 @@ def load_config(path: Path) -> dict[str, Any]:
         "parallel_dockers": parallel,
         "samples": samples,
         "selection_path": selection_path,
+        "result_root": result_root,
+        "repo_cache_dir": repo_cache_dir,
         # Re-run only the stages that have not passed. A sample that died late
         # keeps its accepted clone, reproduction and fine trace.
         "resume": bool(raw.get("resume", False)),
@@ -194,6 +213,10 @@ def load_codex_provider(raw: Any, cli: str) -> dict[str, Any]:
 
     provider_id = str(raw.get("id") or "").strip()
     base_url = str(raw.get("base_url") or "").strip()
+    if not base_url:
+        base_url_env = str(raw.get("base_url_env") or "").strip()
+        if base_url_env:
+            base_url = credential_value(base_url_env)
     if not provider_id:
         raise SystemExit("config.codex_provider.id is required")
     if provider_id in {"openai", "azure", "oss", "chatgpt"}:
@@ -279,6 +302,26 @@ def cleanup_arvo(sample_id: str) -> None:
         )
 
 
+def cleanup_sample_runtime_image(result_dir: Path) -> None:
+    """Evict an explicitly sample-scoped image after its result is frozen."""
+    contract_path = result_dir / "runtime_image.json"
+    if not contract_path.is_file():
+        return
+    try:
+        contract = json.loads(contract_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    if contract.get("evict_after_run") is not True:
+        return
+    image = str(contract.get("image") or "").strip()
+    if not image or image in {"gt-memory-env:latest", "gt-java-env:latest", "gt-python-env:latest"}:
+        return
+    subprocess.run(
+        ["docker", "image", "rm", image],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+
+
 def current_stage(result_dir: Path) -> str:
     try:
         state = json.loads((result_dir / "gt_generation_state.json").read_text(encoding="utf-8"))
@@ -287,8 +330,13 @@ def current_stage(result_dir: Path) -> str:
     return str(state.get("current_stage") or "starting")
 
 
+def _published_sample_id(sample_id: str, selection: dict[str, dict[str, Any]]) -> str:
+    sample = selection.get(sample_id) or {}
+    return str(sample.get("local_sample_id") or sample_id)
+
+
 def completed_samples_to_skip(
-    samples: list[str], cfg: dict[str, Any]
+    samples: list[str], cfg: dict[str, Any], selection: dict[str, dict[str, Any]]
 ) -> list[str]:
     """Ordinary batches skip complete GT; explicit partial reruns repair it."""
     if cfg.get("start_at"):
@@ -305,14 +353,16 @@ def completed_samples_to_skip(
         return [
             sample_id
             for sample_id in samples
-            if portability_gate_passes(REPO_ROOT / "gt_results" / sample_id)
+            if portability_gate_passes(
+                cfg["result_root"] / _published_sample_id(sample_id, selection)
+            )
         ]
     import gt_status
 
     return [
         sample_id
         for sample_id in samples
-        if gt_status.classify(sample_id)[0] == "complete"
+        if gt_status.classify(_published_sample_id(sample_id, selection))[0] == "complete"
     ]
 
 
@@ -785,7 +835,6 @@ def write_provenance(result_dir: Path, cfg: dict[str, Any], track: str) -> None:
         "generated_at": datetime.now().astimezone().isoformat(),
         "cli": cfg["cli"],
         "model": cfg["model"],
-        "model_route": cfg.get("model_route", ""),
         "reasoning_effort": cfg["reasoning_effort"],
         "strict_config": cfg["strict_config"],
         "adapter": str(adapter),
@@ -819,7 +868,9 @@ def run_one(sample_id: str, sample: dict[str, Any], cfg: dict[str, Any],
             running_lock: threading.Lock) -> dict[str, Any]:
     input_path = inputs_dir / f"{sample_id}.json"
     input_path.write_text(json.dumps(sample, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    published_result_dir = REPO_ROOT / "gt_results" / sample_id
+    published_result_dir = cfg["result_root"] / _published_sample_id(
+        sample_id, {sample_id: sample}
+    )
     result_dir = (
         inputs_dir.parent / "results" / sample_id
         if cfg.get("stage01_migration")
@@ -866,6 +917,8 @@ def run_one(sample_id: str, sample: dict[str, Any], cfg: dict[str, Any],
             provenance_dir / "generation_provenance.json"
         ),
     }
+    if cfg.get("repo_cache_dir") is not None:
+        env["GT_REPO_CACHE_DIR"] = str(cfg["repo_cache_dir"])
     if cfg.get("codex_provider"):
         provider = cfg["codex_provider"]
         env.update({
@@ -907,6 +960,8 @@ def run_one(sample_id: str, sample: dict[str, Any], cfg: dict[str, Any],
 
     if track == "arvo":
         cleanup_arvo(sample_id)
+    else:
+        cleanup_sample_runtime_image(published_result_dir)
 
     with running_lock:
         running.pop(sample_id, None)
@@ -975,7 +1030,7 @@ def main(argv: list[str] | None = None) -> int:
         gt_status.scan(gt_status._load_sample_ids(cfg["selection_path"])),
         len(selection), cfg["selection_path"],
     )
-    already_done = completed_samples_to_skip(cfg["samples"], cfg)
+    already_done = completed_samples_to_skip(cfg["samples"], cfg, selection)
     if already_done:
         print(f"skipping {len(already_done)} already-complete sample(s): {sorted(already_done)}", flush=True)
     cfg["samples"] = [s for s in cfg["samples"] if s not in already_done]
@@ -1031,7 +1086,9 @@ def main(argv: list[str] | None = None) -> int:
                 with running_lock:
                     active = {
                         s: {"elapsed_seconds": round(time.monotonic() - t, 1),
-                            "stage": current_stage(REPO_ROOT / "gt_results" / s)}
+                            "stage": current_stage(
+                                cfg["result_root"] / _published_sample_id(s, selection)
+                            )}
                         for s, t in running.items()
                     }
                 print("HEARTBEAT " + json.dumps(active, ensure_ascii=False), flush=True)
@@ -1041,7 +1098,6 @@ def main(argv: list[str] | None = None) -> int:
         "batch": args.batch_name,
         "cli": cfg["cli"],
         "model": cfg["model"],
-        "model_route": cfg.get("model_route", ""),
         "codex_provider": (
             {key: value for key, value in cfg["codex_provider"].items() if key != "env_key"}
             if cfg.get("codex_provider") else None

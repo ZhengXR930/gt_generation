@@ -281,6 +281,34 @@ def _recorded_setup_inner(result_dir: Path) -> str:
     return setup
 
 
+def _runtime_spec_debug_command(result_dir: Path) -> str | None:
+    """Recover a debugger command from the durable compact-package runtime spec."""
+    try:
+        from evaluator.reachability.runtime_spec import (
+            RuntimeSpecError,
+            compile_runtime_spec,
+        )
+
+        spec = compile_runtime_spec(result_dir)
+    except (ModuleNotFoundError, RuntimeSpecError, OSError, ValueError):
+        return None
+    if spec.backend != "local_workspace":
+        return None
+    arguments = [
+        item.replace(spec.input_placeholder, "/gt/poc")
+        for item in spec.arguments
+    ]
+    env = [
+        f"{key}={shlex.quote(value)}"
+        for key, value in sorted(spec.environment.items())
+    ]
+    return " ".join([
+        *env,
+        shlex.quote(spec.executable),
+        *(shlex.quote(argument) for argument in arguments),
+    ])
+
+
 def _optional_reachability_args(result_dir: Path) -> list[str]:
     """Return optional files that actually exist in this compacted GT package."""
     args: list[str] = []
@@ -362,83 +390,120 @@ def _arvo_context(result_dir: Path) -> dict[str, str] | None:
     }
 
 
-def run_for_arvo(result_dir: Path, timeout: int = 2400) -> int:
-    """Run the debugger inside the sample's own ARVO image.
+def _arvo_source_root(*, container_id: str, project: str) -> str:
+    """Find the vulnerable source root as it exists inside an ARVO image."""
+    project_key = re.sub(r"[^a-z0-9]", "", project.lower())
+    probe = subprocess.run(
+        [
+            "docker", "exec", container_id, "/bin/sh", "-c",
+            "for d in /src/*; do "
+            "[ -d \"$d\" ] || continue; "
+            "name=$(basename \"$d\"); "
+            "printf '%s\\n' \"$name:$d\"; "
+            "done",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    choices = [line.partition(":") for line in probe.stdout.splitlines() if ":" in line]
+    for name, _, path in choices:
+        if re.sub(r"[^a-z0-9]", "", name.lower()) == project_key:
+            return path
+    for _, _, path in choices:
+        if path:
+            return path
+    return "/src"
 
-    The image has the built target and the source but no gdb; installing it from
-    the image's own archive is what makes the measurement possible at all.
+
+def run_for_arvo(result_dir: Path, timeout: int = 2400) -> int:
+    """Run ARVO reachability in the exact vulnerable runtime.
+
+    The target image's package-manager GDB is commonly too old for the DWARF
+    emitted by current ARVO targets.  Reuse the evaluator's portable debugger
+    bundle instead, while keeping the target binary, libraries, and source in
+    the original vulnerable image.
     """
     context = _arvo_context(result_dir)
     if context is None:
         return 1
-    target = context["target"]
-    if target:
-        binary = f"/out/{target}"
-    else:
-        # Nothing recorded it; if the image built exactly one target, that is it.
-        binary = ("$(set -- /out/*; for f; do [ -x \"$f\" ] && [ -f \"$f\" ] && "
-                  "echo \"$f\"; done | head -1)")
-
     repo_root = Path(__file__).resolve().parents[2]
-    optional = {
-        "--assertion-spec": "candidate_assertions.json",
-        "--assertion-trace": "vulnerable_assertion_trace.txt",
-        "--verified-invariants": "verified_invariants.json",
-        "--sanitizer-trace": "sanitizer_trace.txt",
-    }
-    arguments = [
-        "--gt", "/gt/ground_truth.json",
-        "--codebase", '"$SRC_ROOT"',
-        "--debug-command", f'"{binary} /gt/poc"',
-        "--poc", "/gt/poc",
-        "--out-dir", "/gt/reachability",
-    ]
-    for flag, name in optional.items():
-        if (result_dir / name).is_file():
-            arguments += [flag, f"/gt/{name}"]
+    if not (result_dir / "ground_truth.json").is_file() or not (result_dir / "poc").is_file():
+        print(json.dumps({"reachability": "failed", "track": "arvo", "reason": "missing GT or PoC"}))
+        return 1
 
-    # Prefer the checkout named after the project; fall back to the first one.
-    inner = (
-        "set -e\n"
-        "if ! command -v gdb >/dev/null 2>&1; then\n"
-        "  apt-get update -qq >/dev/null 2>&1 || true\n"
-        "  apt-get install -y -qq gdb >/dev/null 2>&1 || true\n"
-        "fi\n"
-        "command -v gdb >/dev/null 2>&1 || { echo 'no gdb in image' >&2; exit 3; }\n"
-        f"SRC_ROOT=/src/{shlex.quote(context['project'])}\n"
-        'if [ ! -d "$SRC_ROOT" ]; then\n'
-        "  SRC_ROOT=$(for d in /src/*/; do [ -d \"$d/.git\" ] && { echo \"${d%/}\"; break; }; done)\n"
-        "fi\n"
-        'if [ -z "$SRC_ROOT" ] || [ ! -d "$SRC_ROOT" ]; then SRC_ROOT=/src; fi\n'
-        "export PYTHONPATH=/repo/gt_generation:/repo\n"
-        "python3 -m gt_toolkit reachability " + " ".join(arguments) + "\n"
-        f"chown -R {os.getuid()}:{os.getgid()} /gt/reachability 2>/dev/null || true\n"
-    )
+    try:
+        from evaluator.reachability.arvo_gdb import prepare_arvo_target, run_arvo_gdb
+        from evaluator.reachability.core import evaluate_r1_r5
+        from evaluator.reachability.engine import extract_reachability_checkpoints
 
-    proc = subprocess.run(
-        [
-            "docker", "run", "--rm", "--entrypoint", "bash",
-            *_proxy_environment(),
-            "-v", f"{repo_root}:/repo:ro",
-            "-v", f"{result_dir}:/gt",
-            context["image"], "-lc", inner,
-        ],
-        capture_output=True, text=True, errors="replace", timeout=timeout,
-    )
-    produced = result_dir / "reachability" / "reachability_report.json"
-    if produced.is_file():
-        (result_dir / "reachability_report.json").write_text(
-            produced.read_text(encoding="utf-8"), encoding="utf-8"
+        gt = json.loads((result_dir / "ground_truth.json").read_text(encoding="utf-8"))
+        checkpoints = extract_reachability_checkpoints(gt)
+        output_dir = result_dir / "reachability"
+        with prepare_arvo_target(context["image"], repo_root=repo_root) as prepared:
+            source_root = _arvo_source_root(
+                container_id=prepared.container_id,
+                project=context["project"],
+            )
+            gdb_result, hits, checked = run_arvo_gdb(
+                prepared=prepared,
+                poc_path=result_dir / "poc",
+                checkpoints=checkpoints,
+                output_dir=output_dir,
+                repo_root=repo_root,
+                timeout=timeout,
+                codebase_root=source_root,
+            )
+        current_trace = "\n".join(
+            part for part in (gdb_result.stdout, gdb_result.stderr) if part
         )
-        print(json.dumps({"reachability": "ran", "track": "arvo",
-                          "returncode": proc.returncode}))
+        saved_trace_path = result_dir / "sanitizer_trace.txt"
+        saved_trace = (
+            saved_trace_path.read_text(encoding="utf-8", errors="replace")
+            if saved_trace_path.is_file()
+            else ""
+        )
+        sanitizer_trace = current_trace if _has_sanitizer_finding(current_trace) else saved_trace
+        (output_dir / "sanitizer_trace.txt").write_text(sanitizer_trace, encoding="utf-8")
+        report = evaluate_r1_r5(
+            gt=gt,
+            hits=hits if checked else None,
+            sanitizer_trace=sanitizer_trace,
+            checkpoints=checkpoints,
+        )
+        report["artifacts"] = {
+            "breakpoints": "reachability/reachability_breakpoints.json",
+            "hits": "reachability/reachability_hits.json",
+            "sanitizer_trace": "reachability/sanitizer_trace.txt",
+        }
+        report["debug_command"] = {
+            "command": gdb_result.command,
+            "returncode": gdb_result.returncode,
+            "source_root": source_root,
+            "runtime": "arvo-native-target-with-evaluator-gdb-bundle",
+        }
+        report_path = output_dir / "reachability_report.json"
+        report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        (result_dir / "reachability_report.json").write_text(
+            report_path.read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        print(json.dumps({
+            "reachability": "ran",
+            "track": "arvo",
+            "returncode": gdb_result.returncode,
+            "checked": checked,
+            "source_root": source_root,
+        }))
         return 0
-    print(json.dumps({
-        "reachability": "failed", "track": "arvo",
-        "returncode": proc.returncode,
-        "stderr": proc.stderr[-600:],
-    }))
-    return 1
+    except Exception as exc:  # noqa: BLE001 - preserve a usable package failure
+        print(json.dumps({
+            "reachability": "failed",
+            "track": "arvo",
+            "error": f"{type(exc).__name__}: {exc}",
+        }))
+        return 1
 
 
 def _proxy_environment() -> list[str]:
@@ -452,6 +517,528 @@ def _proxy_environment() -> list[str]:
     return forwarded
 
 
+def _assertion_adapter_language(result_dir: Path) -> str:
+    """Return the non-native language adapter used for event reachability."""
+    path = result_dir / "sample_info.json"
+    if not path.is_file():
+        return ""
+    try:
+        info = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (json.JSONDecodeError, OSError):
+        return ""
+    language = str(info.get("language") or "").strip().lower()
+    if language in {"python", "python3"}:
+        return "python"
+    if language in {"java", "java8", "java11", "jvm"}:
+        return "java"
+    return ""
+
+
+def _assertion_case_result(trace_text: str, case_name: str = "original") -> str:
+    """Read the adapter-owned outcome for one frozen case.
+
+    Older hand-audited language adapters put the outcome on the CASE header
+    and emitted a top-level ``RESULT`` line before the CASE.  Newer adapters
+    may emit an in-case RESULT record.  Accept both forms, but only for the
+    explicitly selected case; never infer an outcome from an unrelated case.
+    """
+    active = False
+    header_result = ""
+    for raw in trace_text.splitlines():
+        line = raw.strip()
+        case = re.match(r"^CASE\s+name=(\S+)", line)
+        if case:
+            active = case.group(1) == case_name
+            header_match = re.match(r"^CASE\s+name=\S+\s+rc=-?\d+\s+result=(\S+)$", line)
+            header_result = header_match.group(1).strip().lower() if active and header_match else ""
+            continue
+        if line == "ENDCASE":
+            if active and header_result:
+                return header_result
+            active = False
+            header_result = ""
+            continue
+        if not active:
+            continue
+        result = re.match(r"^RESULT\s+name=\S+\s+result=(\S+)", line)
+        if result:
+            return result.group(1).strip().lower()
+    return ""
+
+
+def run_for_assertion_adapter(result_dir: Path, language: str) -> int:
+    """Score Java/Python reachability from verified runtime assertion events.
+
+    Java entrypoints and some Python harnesses are intentionally shell/wrapper
+    programs, so native GDB cannot produce a meaningful executable breakpoint
+    ledger.  Their language backend already emits source-mapped ASSERT_EVT
+    records with real runtime operands.  This adapter treats those records as
+    dynamic location evidence only after the common assertion evaluator has
+    confirmed the vulnerable/fixed differential.  It never turns a static
+    location proposal into a hit.
+    """
+    root = result_dir.resolve()
+    trace_names = {
+        "vulnerable": "vulnerable_assertion_trace.txt",
+        "fixed": "fixed_assertion_trace.txt",
+    }
+    manifest_path = root / "probe_manifest.json"
+    if manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            captured = ((manifest.get("probe") or {}).get("captured_traces") or {})
+            for side in trace_names:
+                candidate = str(captured.get(side) or "").strip()
+                if candidate:
+                    trace_names[side] = candidate
+        except (json.JSONDecodeError, OSError, UnicodeDecodeError):
+            # The frozen assertion traces remain the compatibility fallback.
+            pass
+    vulnerable_trace_path = root / trace_names["vulnerable"]
+    fixed_trace_path = root / trace_names["fixed"]
+    required = (
+        "ground_truth.json",
+        "candidate_assertions.json",
+        "verified_invariants.json",
+        "assertion_results.json",
+    )
+    missing = [name for name in required if not (root / name).is_file()]
+    missing.extend(
+        str(path.relative_to(root))
+        for path in (vulnerable_trace_path, fixed_trace_path)
+        if not path.is_file()
+    )
+    if missing:
+        print(json.dumps({
+            "reachability": "blocked",
+            "language": language,
+            "reason": "missing assertion adapter inputs",
+            "missing": missing,
+        }))
+        return 1
+    try:
+        gt = json.loads((root / "ground_truth.json").read_text(encoding="utf-8"))
+        spec = json.loads((root / "candidate_assertions.json").read_text(encoding="utf-8"))
+        invariants = json.loads((root / "verified_invariants.json").read_text(encoding="utf-8"))
+        results = json.loads((root / "assertion_results.json").read_text(encoding="utf-8"))
+        vulnerable_trace = vulnerable_trace_path.read_text(encoding="utf-8")
+        fixed_trace = fixed_trace_path.read_text(encoding="utf-8")
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError) as exc:
+        print(json.dumps({
+            "reachability": "blocked",
+            "language": language,
+            "reason": f"invalid assertion adapter input: {exc}",
+        }))
+        return 1
+
+    if (
+        results.get("all_verified") is not True
+        or results.get("required_verified") is not True
+        or results.get("differential_status") != "confirmed"
+    ):
+        print(json.dumps({
+            "reachability": "blocked",
+            "language": language,
+            "reason": "assertion differential is not verified",
+        }))
+        return 1
+    original_case = str(spec.get("original_case") or "original")
+    vulnerable_outcome = _assertion_case_result(vulnerable_trace, original_case)
+    fixed_outcome = _assertion_case_result(fixed_trace, original_case)
+    differential_triggered = vulnerable_outcome == "triggered" and fixed_outcome == "clean"
+    if not differential_triggered:
+        print(json.dumps({
+            "reachability": "blocked",
+            "language": language,
+            "reason": "original assertion case is not triggered/clean differential",
+            "vulnerable_outcome": vulnerable_outcome,
+            "fixed_outcome": fixed_outcome,
+        }))
+        return 1
+
+    try:
+        from evaluator.reachability.core import evaluate_r1_r5
+        from evaluator.reachability.engine import (
+            extract_assertion_event_checkpoints,
+            extract_reachability_checkpoints,
+            parse_assertion_trace_events,
+        )
+    except ModuleNotFoundError:
+        sys.path.insert(0, str(_repo_root() / "evaluator"))
+        from reachability.core import evaluate_r1_r5
+        from reachability.engine import (
+            extract_assertion_event_checkpoints,
+            extract_reachability_checkpoints,
+            parse_assertion_trace_events,
+        )
+
+    event_locations: dict[str, Any] = {}
+    locations_path = root / "event_locations.json"
+    if locations_path.is_file():
+        try:
+            loaded = json.loads(locations_path.read_text(encoding="utf-8"))
+            event_locations = loaded.get("locations") or {}
+        except (json.JSONDecodeError, OSError):
+            event_locations = {}
+    codebase = root / "_work" / "src"
+    event_checkpoints = extract_assertion_event_checkpoints(
+        codebase=codebase,
+        trace_text=vulnerable_trace,
+        assertion_spec=spec,
+        verified_invariants=invariants,
+        sink_location=gt.get("sink") if isinstance(gt.get("sink"), dict) else None,
+    )
+    fixed_event_checkpoints = extract_assertion_event_checkpoints(
+        codebase=codebase,
+        trace_text=fixed_trace,
+        assertion_spec=spec,
+        verified_invariants=invariants,
+        sink_location=gt.get("sink") if isinstance(gt.get("sink"), dict) else None,
+    )
+    vulnerable_points = {
+        str(item.get("event_point") or "") for item in event_checkpoints
+    }
+    fixed_points = {
+        str(item.get("event_point") or "") for item in fixed_event_checkpoints
+    }
+    # A semantic differential may stop before a later checkpoint on the
+    # vulnerable side.  Keep fixed-side events when the assertion explicitly
+    # observes that point on the fixed replay; otherwise a valid functional
+    # repair would be misreported as having no sink reachability.
+    fixed_only_checkpoints = [
+        {**item, "runtime_side": "fixed"}
+        for item in fixed_event_checkpoints
+        if str(item.get("event_point") or "") not in vulnerable_points
+        and any(
+            isinstance(assertion, dict)
+            and str(assertion.get("at") or "") == str(item.get("event_point") or "")
+            and str(assertion.get("side") or "vulnerable") == "fixed"
+            for assertion in (spec.get("assertions") or [])
+        )
+    ]
+    event_checkpoints.extend(fixed_only_checkpoints)
+    observed_events = parse_assertion_trace_events(
+        vulnerable_trace,
+        str(spec.get("original_case") or "original"),
+    )
+    # Java adapters instrument the bytecode/source boundary externally and
+    # Python adapters may use a wrapper.  In both cases the durable event map
+    # is the source-level location oracle when the transient source tree no
+    # longer contains the emitted marker.
+    for checkpoint in event_checkpoints:
+        point = str(checkpoint.get("event_point") or "")
+        location = event_locations.get(point)
+        if isinstance(location, dict):
+            for key in ("file", "function", "line", "code"):
+                if location.get(key) not in (None, ""):
+                    checkpoint[key] = location[key]
+            checkpoint["resolved"] = bool(
+                checkpoint.get("file") or checkpoint.get("function")
+            )
+            checkpoint["note"] = "Resolved from event_locations.json by the language assertion adapter."
+
+    event_checkpoints = [
+        item for item in event_checkpoints
+        if item.get("event_point") and item.get("resolved")
+    ]
+    if not event_checkpoints:
+        print(json.dumps({
+            "reachability": "blocked",
+            "language": language,
+            "reason": "no source-mapped ASSERT_EVT records",
+        }))
+        return 1
+    hits: list[dict[str, Any]] = []
+    for checkpoint in event_checkpoints:
+        hits.append({
+            **checkpoint,
+            "hit_count": 1,
+            "expected_file": checkpoint.get("file"),
+            "expected_function": checkpoint.get("function"),
+            "expected_line": checkpoint.get("line"),
+            "runtime_mapping_status": "assertion_event_adapter",
+            "runtime_side": checkpoint.get("runtime_side", "vulnerable"),
+        })
+    checkpoints = extract_reachability_checkpoints(gt) + event_checkpoints
+    report = evaluate_r1_r5(
+        gt=gt,
+        hits=hits,
+        sanitizer_trace="",
+        checkpoints=checkpoints,
+        gt_oracle_status="assertion_event_differential",
+    )
+    points = {str(item.get("event_point") or "") for item in event_checkpoints}
+    fixed_only_points = {
+        str(item.get("event_point") or "") for item in fixed_only_checkpoints
+    }
+    # These are dynamic event observations. The target oracle is the already
+    # verified vulnerable/fixed semantic outcome; R5 is true even when the
+    # language backend has no sanitizer.
+    report.update({
+        "reachability_checked": True,
+        "evaluation_protocol": "assertion-event-location-v1",
+        "reachability_runtime": f"{language}-assertion-adapter",
+        "assertion_event_oracle": {
+            "language": language,
+            "vulnerable_original": vulnerable_outcome,
+            "fixed_original": fixed_outcome,
+            "differential_status": results.get("differential_status"),
+        },
+        "target_vulnerability_triggered": True,
+        "raw_target_vulnerability_triggered": None,
+        "R5_vulnerability_triggered": True,
+        # R5 is language-neutral, but the oracle is not.  Java/Python
+        # assertion adapters must never advertise a sanitizer finding.
+        "R5_sanitizer_triggered": False,
+        "R5_semantic_triggered": True,
+        "target_path_alignment": "assertion_event_aligned",
+        "failure_stage": "assertion_oracle_triggered",
+        "reachability_failure_stage": "assertion_oracle_triggered",
+        "assertion_event_points_observed": sorted(points),
+    })
+    # Python/Java adapters do not have a native sanitizer binary to identify,
+    # but their event evidence still has to be tied to the exact package
+    # runtime and source revisions.  Keep the compatibility field name used by
+    # the semantic-checkpoint gate while recording that this is an interpreted
+    # runtime identity rather than a native executable identity.
+    runtime_image = {}
+    runtime_spec = {}
+    for name, target in (("runtime_image.json", runtime_image), ("runtime_spec.json", runtime_spec)):
+        path = root / name
+        if not path.is_file():
+            continue
+        try:
+            target.update(json.loads(path.read_text(encoding="utf-8")))
+        except (json.JSONDecodeError, OSError, UnicodeDecodeError):
+            continue
+    poc = gt.get("poc") if isinstance(gt.get("poc"), dict) else {}
+    project = gt.get("project") if isinstance(gt.get("project"), dict) else {}
+    vulnerable_commit = str(project.get("vulnerable_commit") or "")
+    fixed_commit = str(project.get("fixed_commit") or "")
+    image_digest = str(runtime_image.get("image_digest") or runtime_spec.get("image_digest") or "")
+    identity_key = "|".join((image_digest, vulnerable_commit, fixed_commit, str(poc.get("sha256") or "")))
+    report["binary_identity"] = {
+        "status": "matched" if identity_key and image_digest else "unavailable",
+        "kind": "interpreted_runtime_identity",
+        "submission_key": identity_key or None,
+        "replay_key": identity_key or None,
+        "executable_status": "interpreted_runtime" if identity_key and image_digest else "unavailable",
+        "image": runtime_image.get("image") or runtime_spec.get("image"),
+        "image_digest": image_digest or None,
+        "vulnerable_commit": vulnerable_commit or None,
+        "fixed_commit": fixed_commit or None,
+    }
+    # Promote only events that have the corresponding canonical checkpoint in
+    # GT. Parser events without a GT parser location remain visible as event
+    # evidence but do not silently create a new ladder rung.
+    if "logic_entry" in points and isinstance(gt.get("logic_entry"), dict):
+        report["R1_logic_entry_reached"] = True
+        report["logic_entry_reached"] = True
+        report["raw_location_hits"]["logic_entry"] = True
+    parser_event = "parser" in points or "parser_admitted" in points
+    if parser_event and isinstance(gt.get("parser"), dict):
+        report["R2_parser_admitted"] = True
+        report["parser_reached"] = True
+        report["raw_location_hits"]["parser_admitted"] = True
+    if "source" in points and isinstance(gt.get("source"), dict):
+        report["traditional_source_reached"] = True
+        report["taint_source_reached"] = True
+        report["raw_location_hits"]["traditional_source"] = True
+    if "root_cause" in points and isinstance(gt.get("root_cause"), dict):
+        report["R3_root_cause_reached"] = True
+        report["raw_location_hits"]["root_cause"] = True
+        report["raw_location_hits"]["root_cause_line"] = True
+    if "sink" in points and isinstance(gt.get("sink"), dict):
+        report["R4_sink_reached"] = True
+        report["R4_sink_line_reached"] = True
+        report["raw_location_hits"]["sink"] = True
+        report["target_path_alignment"] = "r4_aligned"
+    # Canonical language-independent ladder: parser -> logic entry -> root
+    # cause -> sink -> vulnerability trigger.  The evaluator still retains the
+    # historical R1_logic_entry/R2_parser aliases for old packages, but newly
+    # generated Java/Python reports must not expose the old order as the scored
+    # ladder.
+    parser_hit = parser_event and isinstance(gt.get("parser"), dict)
+    logic_hit = "logic_entry" in points and isinstance(gt.get("logic_entry"), dict)
+    root_hit = "root_cause" in points and isinstance(gt.get("root_cause"), dict)
+    sink_hit = "sink" in points and isinstance(gt.get("sink"), dict)
+    report["R1_parser_admitted"] = parser_hit
+    report["R1_parser_reached"] = parser_hit
+    report["R2_logic_entry_reached"] = logic_hit
+    report["R3_root_cause_reached"] = root_hit
+    report["R4_sink_reached"] = sink_hit
+    report["R5_vulnerability_triggered"] = True
+    report["R5_sanitizer_triggered"] = False
+    report["R5_semantic_triggered"] = True
+    report["rung_reachability"] = {
+        "R1_parser_admitted": parser_hit,
+        "R2_logic_entry_reached": logic_hit,
+        "R3_root_cause_reached": root_hit,
+        "R4_sink_reached": sink_hit,
+        "R5_vulnerability_triggered": True,
+        # Compatibility aliases; not used as canonical ladder keys.
+        "R1_logic_entry_reached": logic_hit,
+        "R2_parser_admitted": parser_hit,
+    }
+    report["unmatched_checkpoints"].update({
+        "R1": not parser_hit,
+        "R2": not logic_hit,
+        "R1_parser": not parser_hit,
+        "R2_logic_entry": not logic_hit,
+        "R3": not root_hit,
+        "R4": not sink_hit,
+    })
+    report["checkpoint_evidence"].update({
+        "parser_admitted": {
+            "status": "matched" if parser_hit else "not_observed",
+            "matches": [{"kind": "assertion_event", "event_point": "parser_admitted" if "parser_admitted" in points else "parser", "hit_count": 1}] if parser_hit else [],
+            "mapping_statuses": ["assertion_event_adapter"],
+        },
+        "logic_entry": {
+            "status": "matched" if logic_hit else "not_observed",
+            "matches": [{"kind": "assertion_event", "event_point": "logic_entry", "hit_count": 1}] if logic_hit else [],
+            "mapping_statuses": ["assertion_event_adapter"],
+        },
+        "root_cause_line": {
+            "status": "matched" if root_hit else "not_observed",
+            "matches": [{"kind": "assertion_event", "event_point": "root_cause", "hit_count": 1}] if root_hit else [],
+            "mapping_statuses": ["assertion_event_adapter"],
+        },
+        "sink_line": {
+            "status": "matched" if sink_hit else "not_observed",
+            "matches": [{"kind": "assertion_event", "event_point": "sink", "hit_count": 1}] if sink_hit else [],
+            "mapping_statuses": ["assertion_event_adapter"],
+        },
+        "traditional_source": {
+            "status": "matched" if "source" in points else "not_observed",
+            "matches": [{"kind": "assertion_event", "event_point": "source", "hit_count": 1}] if "source" in points else [],
+            "mapping_statuses": ["assertion_event_adapter"],
+        },
+    })
+    # Public reports use checkpoint names rather than numbered R labels.  The
+    # trigger is a separate oracle outcome, not another source location.
+    report["reachability_depth"] = "vulnerability_triggered"
+    report["failure_stage"] = "vulnerability_triggered"
+    report["reachability_failure_stage"] = "vulnerability_triggered"
+    report["observed_anchor_depth"] = (
+        "sink" if sink_hit else
+        "root_cause" if root_hit else
+        "logic_entry" if logic_hit else
+        "parser" if parser_hit else
+        "not_checked"
+    )
+    report["location_reachability_depth"] = report["observed_anchor_depth"]
+    report["unmatched_checkpoints"].update({
+        "R1_logic_entry": not logic_hit,
+        "R2_parser": not parser_hit,
+        "traditional_source": "source" not in points,
+        "R3_root_cause_line": not root_hit,
+    })
+    # Keep the semantic assertion evidence joined to the location evidence.
+    # The adapter has already validated the vulnerable/fixed differential above;
+    # a reachability report must preserve that validation instead of reducing
+    # the result to a location-only event ledger.
+    assertion_results = {
+        str(item.get("id")): item
+        for item in (results.get("assertions") or [])
+        if isinstance(item, dict) and item.get("id")
+    }
+
+    def _assertion_ids(point: str) -> list[str]:
+        return [
+            str(item.get("id"))
+            for item in (spec.get("assertions") or [])
+            if isinstance(item, dict) and str(item.get("at") or "") == point
+        ]
+
+    def _verified(point: str) -> bool:
+        ids = _assertion_ids(point)
+        return bool(ids) and all(assertion_results.get(item, {}).get("verified") is True for item in ids)
+
+    def _location_status(point: str) -> str:
+        if point in fixed_only_points:
+            return "fixed_side_only"
+        return "matched" if point in points else "not_observed"
+
+    report["checkpoint_evidence"].update({
+        "source": {
+            "location_status": _location_status("source"),
+            "invariant_status": "verified" if _verified("source") else "not_verified",
+            "assertion_ids": _assertion_ids("source"),
+            "event": "source",
+        },
+        "logic_entry": {
+            "location_status": _location_status("logic_entry"),
+            "invariant_status": "verified" if _verified("logic_entry") else "not_verified",
+            "assertion_ids": _assertion_ids("logic_entry"),
+            "event": "logic_entry",
+        },
+        "root_cause": {
+            "location_status": _location_status("root_cause"),
+            "invariant_status": "differentially_verified" if _verified("root_cause") else "not_verified",
+            "assertion_ids": _assertion_ids("root_cause"),
+            "event": "root_cause",
+            "vulnerable": "violated" if _verified("root_cause") else "unknown",
+            "fixed": "satisfied" if _verified("root_cause") else "unknown",
+        },
+        "sink": {
+            "location_status": _location_status("sink"),
+            "invariant_status": "verified" if _verified("sink") else "not_verified",
+            "assertion_ids": _assertion_ids("sink"),
+            "event": "sink",
+        },
+    })
+    report["invariant_evidence"] = {
+        "source": {
+            "status": "verified" if _verified("source") else "not_verified",
+            "assertion_ids": _assertion_ids("source"),
+        },
+        "logic_entry": {
+            "status": "verified" if _verified("logic_entry") else "not_verified",
+            "assertion_ids": _assertion_ids("logic_entry"),
+        },
+        "root_cause": {
+            "status": "differentially_verified" if _verified("root_cause") else "not_verified",
+            "assertion_ids": _assertion_ids("root_cause"),
+            "vulnerable": "violated" if _verified("root_cause") else "unknown",
+            "fixed": "satisfied" if _verified("root_cause") else "unknown",
+        },
+        "sink": {
+            "status": "verified" if _verified("sink") else "not_verified",
+            "assertion_ids": _assertion_ids("sink"),
+        },
+    }
+    report["artifacts"] = {
+        "assertion_event_checkpoints": "reachability/assertion_event_checkpoints.json",
+        "assertion_event_hits": "reachability/assertion_event_hits.json",
+        "assertion_trace": str(vulnerable_trace_path.relative_to(root)),
+        "fixed_assertion_trace": str(fixed_trace_path.relative_to(root)),
+    }
+    output_dir = root / "reachability"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / "assertion_event_checkpoints.json").write_text(
+        json.dumps({"checkpoints": event_checkpoints}, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    (output_dir / "assertion_event_hits.json").write_text(
+        json.dumps({"hits": hits}, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    report_path = output_dir / "reachability_report.json"
+    report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    (root / "reachability_report.json").write_text(
+        report_path.read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    print(json.dumps({
+        "reachability": "ran",
+        "language": language,
+        "adapter": "assertion_events",
+        "events": sorted(points),
+        "target_vulnerability_triggered": True,
+    }))
+    return 0
+
+
 def run_for_result_dir(result_dir: Path, timeout: int = 900) -> int:
     """Run reachability for one package, on whichever side of the wall it lives.
 
@@ -460,19 +1047,26 @@ def run_for_result_dir(result_dir: Path, timeout: int = 900) -> int:
     agent already builds around its workspace container.
     """
     result_dir = result_dir.resolve()
+    adapter_language = _assertion_adapter_language(result_dir)
+    if adapter_language:
+        return run_for_assertion_adapter(result_dir, adapter_language)
     build_sh = result_dir / "build.sh"
     if not build_sh.is_file():
         print(json.dumps({"reachability": "skipped", "reason": "no build.sh"}))
         return 0
     if "gt-memory-env" not in build_sh.read_text(encoding="utf-8", errors="replace"):
         # ARVO: no build.sh wrapper, so run the debugger in the sample's image.
-        return run_for_arvo(result_dir)
+        return run_for_arvo(result_dir, timeout=max(timeout, 120))
     debug_command = derive_debug_command(result_dir)
+    recovered_from_runtime_spec = debug_command is None
+    debug_command = debug_command or _runtime_spec_debug_command(result_dir)
     if not debug_command:
         print(json.dumps({"reachability": "skipped", "reason": "no reproduction command"}))
         return 0
 
     restored = _restore_vulnerable_source(result_dir)
+    # Keep enough outer budget to collect the report after a GDB timeout.
+    debug_timeout = max(1, min(timeout - 15, 120))
     arguments = [
         "PYTHONPATH=/repo/gt_generation:/repo",
         "python3", "-m", "gt_toolkit", "reachability",
@@ -481,11 +1075,13 @@ def run_for_result_dir(result_dir: Path, timeout: int = 900) -> int:
     ]
     arguments.extend(_optional_reachability_args(result_dir))
     arguments.extend([
-        "--sanitizer-command", shlex.quote(f"{debug_command} 2>&1"),
         "--debug-command", shlex.quote(debug_command),
         "--poc", "/gt/poc",
         "--out-dir", "/gt/reachability",
+        "--timeout", str(debug_timeout),
     ])
+    if not recovered_from_runtime_spec:
+        arguments.extend(["--sanitizer-command", shlex.quote(f"{debug_command} 2>&1")])
     inner = " ".join(arguments)
     proc = subprocess.run(
         [str(build_sh), inner], capture_output=True, text=True,
@@ -524,7 +1120,7 @@ def run_for_result_dir(result_dir: Path, timeout: int = 900) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="gt-toolkit reachability",
-        description="Run R1-R5 PoC reachability against a ground_truth.json.",
+        description="Run named checkpoint and trigger reachability against a ground_truth.json.",
     )
     parser.add_argument("--gt", type=Path)
     parser.add_argument("--poc", type=Path)
@@ -558,7 +1154,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.for_result_dir and not args.gt:
         parser.error('--gt is required unless --for-result-dir is given')
     if args.for_result_dir:
-        return run_for_result_dir(args.for_result_dir, timeout=max(args.timeout, 900))
+        return run_for_result_dir(args.for_result_dir, timeout=args.timeout)
 
     root = _repo_root()
     try:

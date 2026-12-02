@@ -14,15 +14,24 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from evaluator.field_bindings import parse_binding
+from evaluator.gt_paths import resolve_gt_dir
+
+from evaluator.field_bindings import effective_bindings, parse_binding
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 GT_RESULTS = REPO_ROOT / "gt_results"
 
-OPS = {"eq", "ne", "lt", "le", "gt", "ge", "same_object"}
+OPS = {
+    "eq", "ne", "lt", "le", "gt", "ge",
+}
 FLIPPED_OPS = {"lt": "gt", "gt": "lt", "le": "ge", "ge": "le", "eq": "eq", "ne": "ne"}
-IDENTITY_OPS = {"eq", "same_object"}
+# Logical complements describe the same boundary from the opposite side.  For
+# example, the safety condition ``a < b`` and the violating condition
+# ``a >= b`` have identical operands and differ only in polarity.
+COMPLEMENT_OPS = {
+    "lt": "ge", "ge": "lt", "le": "gt", "gt": "le", "eq": "ne", "ne": "eq",
+}
 EDGE_TYPES = {"data", "control", "order"}
 OBLIGATION_ROLES = {"root_cause", "root_obligation", "obligation"}
 DEFAULT_LINE_TOLERANCE = 5
@@ -42,6 +51,231 @@ _SIMPLE_CAST_RE = re.compile(
     r"\(\s*(?:const\s+|volatile\s+|struct\s+|enum\s+|union\s+|"
     r"[A-Za-z_][A-Za-z0-9_]*\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\s*\*)+\s*\)"
 )
+_SCALAR_CAST_RE = re.compile(
+    r"\(\s*(?:const\s+|volatile\s+|unsigned\s+|signed\s+|long\s+|short\s+)*"
+    r"(?:void|bool|char|short|int|long|float|double|size_t|ssize_t|"
+    r"u?int(?:8|16|32|64)_t)\s*\)"
+)
+_TRAILING_ANNOTATION_RE = re.compile(
+    r"(?P<expr>.+?)\s*\((?P<annotation>[^()]*\s+[^()]*)\)\s*$",
+    re.DOTALL,
+)
+_ANNOTATION_OPERATOR_RE = re.compile(r"(?:->|::|[+\-*/%<>=!&|^~\[\].?:])")
+
+
+class _CExpressionParser:
+    """Small, deterministic parser for C/C++ expression fragments.
+
+    The evaluator receives expressions, not complete translation units.  A
+    full compiler AST would require the sample's headers, macros and typedefs,
+    which are deliberately unavailable while scoring.  This parser therefore
+    builds an AST for the source-level constructs that can occur in relation
+    operands and keeps the important semantic structure: operators, order of
+    operands, member access, subscripts, calls, casts and literals.
+
+    It is intentionally conservative: an unparseable expression falls back to
+    the exact normalized text key and is never reduced to an identifier set.
+    """
+
+    _TOKEN_RE = re.compile(
+        r"\s*(?:(?P<number>0[xX][0-9A-Fa-f]+(?:[uUlL]+)?|"
+        r"(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?[uUlLfF]*)|"
+        r"(?P<string>\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*')|"
+        r"(?P<ident>[A-Za-z_][A-Za-z0-9_]*)|"
+        r"(?P<op>->|::|==|!=|<=|>=|&&|\|\||<<|>>|\+\+|--|"
+        r"\+=|-=|\*=|/=|%=|&=|\|=|\^=|[()\[\]{},.?~!%^*/+\-&|<>=:]))"
+    )
+    _PRECEDENCE = {
+        ",": 1,
+        "=": 2,
+        "+=": 2,
+        "-=": 2,
+        "*=": 2,
+        "/=": 2,
+        "%=": 2,
+        "&=": 2,
+        "|=": 2,
+        "^=": 2,
+        "||": 3,
+        "&&": 4,
+        "|": 5,
+        "^": 6,
+        "&": 7,
+        "==": 8,
+        "!=": 8,
+        "<": 9,
+        "<=": 9,
+        ">": 9,
+        ">=": 9,
+        "<<": 10,
+        ">>": 10,
+        "+": 11,
+        "-": 11,
+        "*": 12,
+        "/": 12,
+        "%": 12,
+    }
+
+    def __init__(self, text: str):
+        self.text = text
+        self.tokens: list[tuple[str, str]] = []
+        self.index = 0
+        self._tokenize()
+
+    def _tokenize(self) -> None:
+        text = self.text
+        index = 0
+        while index < len(text):
+            # Check comments after whitespace so ``a /* note */ + b`` is
+            # parsed as an expression rather than rejected at the space.
+            while index < len(text) and text[index].isspace():
+                index += 1
+            if index >= len(text):
+                break
+            if text.startswith("//", index):
+                break
+            if text.startswith("/*", index):
+                end = text.find("*/", index + 2)
+                if end < 0:
+                    raise ValueError("unterminated comment")
+                index = end + 2
+                continue
+            match = self._TOKEN_RE.match(text, index)
+            if not match:
+                if text[index:].strip() == "":
+                    break
+                raise ValueError(f"unexpected expression character {text[index]!r}")
+            kind = "number" if match.group("number") else (
+                "literal" if match.group("string") else (
+                    "ident" if match.group("ident") else "op"
+                )
+            )
+            value = match.group(kind if kind != "literal" else "string")
+            self.tokens.append((kind, value))
+            index = match.end()
+        self.tokens.append(("eof", ""))
+
+    def peek(self, value: str | None = None) -> bool:
+        kind, token = self.tokens[self.index]
+        return token == value if value is not None else kind != "eof"
+
+    def take(self, value: str | None = None) -> tuple[str, str]:
+        token = self.tokens[self.index]
+        if value is not None and token[1] != value:
+            raise ValueError(f"expected {value!r}, got {token[1]!r}")
+        self.index += 1
+        return token
+
+    def parse(self) -> tuple[Any, ...]:
+        result = self._expression(0)
+        if self.peek():
+            raise ValueError(f"trailing token {self.tokens[self.index][1]!r}")
+        return result
+
+    def _expression(self, minimum_precedence: int) -> tuple[Any, ...]:
+        left = self._prefix()
+        while True:
+            if self.peek("?"):
+                if 2 < minimum_precedence:
+                    break
+                self.take("?")
+                middle = self._expression(0)
+                self.take(":")
+                right = self._expression(2)
+                left = ("ternary", left, middle, right)
+                continue
+            token = self.tokens[self.index][1]
+            precedence = self._PRECEDENCE.get(token)
+            if precedence is None or precedence < minimum_precedence:
+                break
+            self.take()
+            # Assignment and comma are right associative; the rest are left
+            # associative and retain their exact tree shape.
+            next_minimum = precedence if precedence <= 2 else precedence + 1
+            right = self._expression(next_minimum)
+            left = ("binary", token, left, right)
+        return left
+
+    def _prefix(self) -> tuple[Any, ...]:
+        kind, value = self.tokens[self.index]
+        if value in {"+", "-", "!", "~", "*", "&", "++", "--"}:
+            self.take()
+            return ("unary", value, self._prefix())
+        if kind == "ident" and value == "sizeof":
+            self.take()
+            return self._postfix(("id", value))
+        if value == "(":
+            self.take("(")
+            inner = self._expression(0)
+            self.take(")")
+            return self._postfix(inner)
+        if kind in {"ident", "number", "literal"}:
+            self.take()
+            atom = ("id", value) if kind == "ident" else (kind, value)
+            return self._postfix(atom)
+        raise ValueError(f"unexpected prefix token {value!r}")
+
+    def _postfix(self, node: tuple[Any, ...]) -> tuple[Any, ...]:
+        while True:
+            if self.peek("["):
+                self.take("[")
+                index = self._expression(0)
+                self.take("]")
+                node = ("index", node, index)
+            elif self.peek("("):
+                self.take("(")
+                args = []
+                if not self.peek(")"):
+                    while True:
+                        args.append(self._expression(2))
+                        if not self.peek(","):
+                            break
+                        self.take(",")
+                self.take(")")
+                node = ("call", node, tuple(args))
+            elif self.tokens[self.index][1] in {".", "->", "::"}:
+                operator = self.take()[1]
+                kind, member = self.take()
+                if kind != "ident":
+                    raise ValueError("member name must be an identifier")
+                node = ("member", operator, node, member)
+            elif self.tokens[self.index][1] in {"++", "--"}:
+                node = ("postfix", self.take()[1], node)
+            else:
+                return node
+
+
+def _expression_ast_tree(value: Any) -> tuple[Any, ...] | None:
+    """Parse one source expression after removing only representation noise."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    text = ExpressionNormalizer._strip_outer_parens(text)
+    text = ExpressionNormalizer._strip_cast_wrappers(text)
+    annotation = _TRAILING_ANNOTATION_RE.match(text)
+    if (
+        annotation
+        and "," not in annotation.group("annotation")
+        and any(char in annotation.group("expr") for char in "+-*/%<>&|=" )
+        and any(char in annotation.group("annotation") for char in " \t")
+        # Parenthesized C expressions such as ``(s - data)`` and
+        # ``(prop_size & 1)`` are part of the AST, not trailing prose.  Only
+        # discard a suffix when it contains whitespace but no C operators.
+        and not _ANNOTATION_OPERATOR_RE.search(annotation.group("annotation"))
+    ):
+        text = annotation.group("expr").strip()
+    try:
+        return _CExpressionParser(text).parse()
+    except ValueError:
+        return None
+
+
+def _expression_ast_key(value: Any) -> str | None:
+    """Return a structural key, or ``None`` when the fragment is not parseable."""
+    tree = _expression_ast_tree(value)
+    if tree is None:
+        return None
+    return "ast:" + repr(tree)
 
 
 @dataclass(frozen=True)
@@ -58,23 +292,67 @@ class ExpressionNormalizer:
         "exact": 0,
         "structural": 1,
         "alias": 2,
-        "constant": 3,
-        "partial": 4,
+        "wrapper_alias": 3,
+        "constant": 4,
+        "object": 5,
     }
 
-    def __init__(self, bindings: dict[str, Any]):
+    def __init__(
+        self,
+        bindings: dict[str, Any],
+        operand_aliases: list[Any] | None = None,
+    ):
         self.alias_index: dict[str, set[str]] = {}
+        # These are explicit GT facts, derived during GT construction from a
+        # direct wrapper call.  They are deliberately kept separate from the
+        # ordinary field-binding aliases: a wrapper mapping is an operand-level
+        # calling-convention fact, not a source alias that should affect
+        # relation matching.
+        self.operand_alias_pairs: list[tuple[set[str], set[str]]] = []
         for key, value in bindings.items():
             binding = parse_binding(str(key), value)
-            class_id = str(binding.canonical or binding.key or key)
-            candidates: list[Any] = [binding.key, binding.canonical, binding.expr]
-            candidates.extend(binding.aliases)
+            # Binding keys/canonical values are event-local assertion labels
+            # (for example ``buf_decl.zero_init``), not source expressions.
+            # They are useful to the runtime assertion evaluator but are
+            # hidden implementation labels that an agent cannot recover from
+            # source.  Only the source ``expr`` and explicit aliases may enter
+            # reasoning equivalence classes.
+            class_id = str(binding.key or key)
+            candidates: list[Any] = []
+            for candidate in [binding.expr, *binding.aliases]:
+                candidate_text = str(candidate or "").strip()
+                if not candidate_text:
+                    continue
+                # ``parse_binding`` preserves the event label in aliases for
+                # old packages.  Do not re-introduce it as a matchable term.
+                if candidate_text in {binding.key, binding.canonical}:
+                    continue
+                # A bare ``zero_init`` is the old semantic shorthand for a
+                # hidden declaration property, not a source token.  A real
+                # source carrier such as ``buf``/``decompressed`` remains in
+                # the same binding and is retained.
+                if candidate_text == "zero_init":
+                    continue
+                candidates.append(candidate_text)
             for candidate in candidates:
                 for normalized in self._structural_keys(candidate):
                     self.alias_index.setdefault(normalized, set()).add(class_id)
                 constant = self._constant_key(candidate)
                 if constant:
                     self.alias_index.setdefault(constant, set()).add(class_id)
+        for item in operand_aliases or []:
+            if not isinstance(item, dict):
+                continue
+            left = item.get("left") or item.get("canonical")
+            rights = item.get("right")
+            if rights is None:
+                rights = item.get("aliases")
+            if isinstance(rights, (str, int, float)):
+                rights = [rights]
+            if not isinstance(rights, list):
+                continue
+            for right in rights:
+                self.add_operand_alias(left, right)
 
     def keys(self, expression: Any) -> dict[str, str]:
         keys: dict[str, str] = {}
@@ -102,9 +380,6 @@ class ExpressionNormalizer:
         right_keys = self.keys(right)
         common = set(left_keys) & set(right_keys)
         if not common:
-            partial = self._partial_compare(left, right)
-            if partial["matched"]:
-                return partial
             return {
                 "matched": False,
                 "norm_tier": "unresolved",
@@ -130,17 +405,77 @@ class ExpressionNormalizer:
             "matched_key": key,
         }
 
-    def _partial_compare(self, left: Any, right: Any) -> dict[str, Any]:
-        """Return a non-exact subexpression match.
+    def add_operand_alias(self, left: Any, right: Any) -> None:
+        """Register one symmetric, operand-only wrapper mapping."""
+        left_keys = self._structural_keys(left)
+        right_keys = self._structural_keys(right)
+        if not left_keys or not right_keys:
+            return
+        pair = (left_keys, right_keys)
+        if not any(
+            (pair[0] == old[0] and pair[1] == old[1])
+            or (pair[0] == old[1] and pair[1] == old[0])
+            for old in self.operand_alias_pairs
+        ):
+            self.operand_alias_pairs.append(pair)
 
-        This is deliberately lower-tier than alias/constant matching and is not
-        used by hard all-operands scores.  It captures cases such as GT
-        ``buf`` vs agent ``fn(buf, len)`` or GT ``_starttab`` vs agent
-        ``_starttab[o]`` for partial reasoning diagnostics.
+    def compare_operand(self, left: Any, right: Any) -> dict[str, Any]:
+        """Compare operands, including conservative direct-wrapper mappings.
+
+        Complete expression-tree comparison remains the first choice.  A
+        wrapper mapping is used only after that fails, and object projection
+        is the final operand-only fallback.  This method must not be used for
+        relation.left/right, because a caller's argument and a callee's
+        formal parameter are not the same relation expression.
         """
-        left_keys = self._partial_keys(left)
-        right_keys = self._partial_keys(right)
-        common = left_keys & right_keys
+        direct = self.compare(left, right)
+        if direct.get("matched") is True:
+            return direct
+
+        left_keys = self._structural_keys(left)
+        right_keys = self._structural_keys(right)
+        for left_aliases, right_aliases in self.operand_alias_pairs:
+            if (
+                left_keys & left_aliases and right_keys & right_aliases
+            ) or (
+                left_keys & right_aliases and right_keys & left_aliases
+            ):
+                return {
+                    "matched": True,
+                    "norm_tier": "wrapper_alias",
+                    "left": left,
+                    "right": right,
+                    "matched_key": "wrapper_alias",
+                }
+        return self.compare_objects(left, right)
+
+    def object_keys(self, expression: Any) -> set[str]:
+        """Project an expression to the storage objects it refers to.
+
+        This is deliberately separate from ``keys()/compare()``.  Relation
+        matching must preserve the complete expression tree, while operand
+        matching may treat ``buf``, ``buf[i]`` and ``strstr(buf, ...)`` as
+        references to the same storage object.
+        """
+        tree = _expression_ast_tree(expression)
+        if tree is None:
+            return set()
+        paths = self._object_paths(tree)
+        # A multi-object arithmetic expression is not an object identity.  In
+        # particular, do not let ``a+b`` and ``a-b`` match merely because both
+        # project to {a,b}; their complete ASTs remain different relations.
+        if tree[0] in {"binary", "ternary"} and len(paths) > 1:
+            return set()
+        return {
+            f"object:{path}"
+            for path in paths
+            if path
+        }
+
+    def compare_objects(self, left: Any, right: Any) -> dict[str, Any]:
+        left_keys = self.object_keys(left)
+        right_keys = self.object_keys(right)
+        common = sorted(left_keys & right_keys)
         if not common:
             return {
                 "matched": False,
@@ -150,31 +485,64 @@ class ExpressionNormalizer:
             }
         return {
             "matched": True,
-            "norm_tier": "partial",
+            "norm_tier": "object",
             "left": left,
             "right": right,
-            "matched_key": sorted(common, key=len)[-1],
+            "matched_key": common[0],
         }
 
     @classmethod
-    def _partial_keys(cls, value: Any) -> set[str]:
-        text = str(value or "").strip()
-        keys: set[str] = set()
-        for structural in cls._structural_keys(text):
-            raw = structural[len("struct:"):] if structural.startswith("struct:") else structural
-            if raw:
-                keys.add(f"partial:{raw}")
-        no_space = _SPACE_RE.sub("", text).replace("->", ".")
-        for token in _TOKEN_RE.findall(no_space):
-            if not token:
-                continue
-            keys.add(f"partial:{token}")
-            if "." in token:
-                parts = [part for part in token.split(".") if part]
-                keys.add(f"partial:{parts[-1]}")
-                for index in range(1, len(parts)):
-                    keys.add(f"partial:{'.'.join(parts[:index])}")
-        return keys
+    def _object_paths(cls, tree: tuple[Any, ...]) -> set[str]:
+        kind = tree[0]
+        if kind == "id":
+            value = str(tree[1])
+            if value in {"true", "false", "NULL", "nullptr"}:
+                return set()
+            return {value}
+        if kind in {"number", "literal"}:
+            return set()
+        if kind == "member":
+            base_paths = cls._object_paths(tree[2])
+            operator = str(tree[1])
+            member = str(tree[3])
+            return {
+                f"{base}{operator}{member}"
+                for base in base_paths
+            }
+        if kind == "index":
+            # An indexed access identifies the storage object, not the
+            # particular runtime index.  The index expression remains part of
+            # the relation AST when a relation is being compared.
+            return cls._object_paths(tree[1])
+        if kind in {"unary", "postfix"}:
+            return cls._object_paths(tree[2])
+        if kind == "binary":
+            return cls._object_paths(tree[2]) | cls._object_paths(tree[3])
+        if kind == "ternary":
+            return (
+                cls._object_paths(tree[1])
+                | cls._object_paths(tree[2])
+                | cls._object_paths(tree[3])
+            )
+        if kind == "call":
+            callee = tree[1]
+            # A method call refers to its receiver, not to the method name.
+            paths = (
+                cls._object_paths(callee[2])
+                if callee[0] == "member"
+                else set()
+            )
+            if callee[0] == "id" and str(callee[1]) == "sizeof":
+                # sizeof(type) is a constant; sizeof(object) retains the
+                # object only when its argument is a storage expression.
+                for argument in tree[2]:
+                    if argument[0] != "id":
+                        paths |= cls._object_paths(argument)
+                return paths
+            for argument in tree[2]:
+                paths |= cls._object_paths(argument)
+            return paths
+        return set()
 
     @classmethod
     def _structural_keys(cls, value: Any) -> set[str]:
@@ -187,14 +555,11 @@ class ExpressionNormalizer:
         forms.add(stripped)
         no_cast = cls._strip_cast_wrappers(stripped)
         forms.add(no_cast)
-        arrow = no_cast.replace("->", ".")
-        forms.add(arrow)
-        # Pointer/address syntax often differs between GT aliases and agent
-        # claims.  Keep this as an additional key, not the only key, so precise
-        # forms still win when present.
-        pointer_neutral = arrow.replace("*", "").replace("&", "")
-        forms.add(pointer_neutral)
-        return {f"struct:{item}" for item in forms if item}
+        keys = {f"struct:{item}" for item in forms if item}
+        ast_key = _expression_ast_key(text)
+        if ast_key:
+            keys.add(ast_key)
+        return keys
 
     @staticmethod
     def _strip_outer_parens(value: str) -> str:
@@ -227,6 +592,7 @@ class ExpressionNormalizer:
                 text = cls._strip_outer_parens(match.group(1))
                 continue
             no_c_cast = _SIMPLE_CAST_RE.sub("", text)
+            no_c_cast = _SCALAR_CAST_RE.sub("", no_c_cast)
             if no_c_cast != text:
                 text = cls._strip_outer_parens(no_c_cast)
                 continue
@@ -317,11 +683,17 @@ def score_vuln_logic(
     line_tolerance: int = DEFAULT_LINE_TOLERANCE,
 ) -> dict[str, Any]:
     """Score one model ``vuln_logic`` object against one GT sample."""
-    gt_dir = gt_dir or (GT_RESULTS / sample_id)
+    gt_dir = gt_dir or resolve_gt_dir(sample_id, gt_root=GT_RESULTS)
     gt = _load_json(gt_dir / "ground_truth.json")
     invariants = _load_json(gt_dir / "verified_invariants.json")
-    bindings = (_load_json(gt_dir / "field_bindings.json").get("bindings") or {})
-    normalizer = ExpressionNormalizer(bindings if isinstance(bindings, dict) else {})
+    binding_doc = _load_json(gt_dir / "field_bindings.json") if (gt_dir / "field_bindings.json").is_file() else {}
+    effective = effective_bindings(invariants, binding_doc)
+    bindings = effective.get("bindings") or {}
+    operand_aliases = binding_doc.get("operand_aliases") or []
+    normalizer = ExpressionNormalizer(
+        bindings if isinstance(bindings, dict) else {},
+        operand_aliases if isinstance(operand_aliases, list) else [],
+    )
 
     nodes = [item for item in invariants.get("nodes", []) if isinstance(item, dict)]
     edges = [item for item in invariants.get("edges", []) if isinstance(item, dict)]
@@ -331,9 +703,12 @@ def score_vuln_logic(
         if str(item.get("invariant_id") or "")
     }
     root_id = str((invariants.get("root_cause_criterion") or {}).get("invariant_id") or "")
-    source = _first_node(nodes, {"source"})
+    source = _select_role_node(nodes, {"source"}, gt.get("source"))
     obligation = node_by_id.get(root_id) or _first_node(nodes, OBLIGATION_ROLES)
-    sink = _first_node(nodes, {"sink"})
+    invariant_graph_edges = _graph_edges_from_gt(edges, node_by_id)
+    sink = _select_reachable_role_node(
+        nodes, gt.get("sink"), invariant_graph_edges, _node_id(obligation)
+    )
     source_chain = _chain_anchor_node(gt.get("source"), source, "source")
     obligation_chain = _chain_anchor_node(
         gt.get("root_cause"), obligation, "root_cause"
@@ -355,110 +730,54 @@ def score_vuln_logic(
         line_tolerance=line_tolerance,
         require_relation=True,
         allow_flipped_relation=True,
+        allow_complement_relation=True,
     )
     sink_result = _match_point(
         sink_chain,
         logic.get("sink"),
         normalizer,
         line_tolerance=line_tolerance,
-        require_relation=True,
-        allow_flipped_relation=True,
+        require_relation=False,
+        allow_flipped_relation=False,
+        allow_complement_relation=False,
     )
-    propagation_rows = [
-        _match_edge(edge, node_by_id, logic.get("propagation"), normalizer, line_tolerance)
-        for edge in edges
-        if isinstance(edge, dict)
-    ]
-    chain_rows = _match_propagation_chains(
-        source_chain,
-        obligation_chain,
-        sink_chain,
-        edges,
-        node_by_id,
-        gt,
-        logic.get("propagation"),
-        normalizer,
-        line_tolerance,
-    )
-    chain_available = [row for row in chain_rows if row.get("available") is not False]
-    loc_score = _rate(row.get("loc_hit") is True for row in chain_available)
-    partial_score = _rate(row.get("partial_hit") is True for row in chain_available)
-    carrier_score = _rate(row.get("carrier_hit") is True for row in chain_available)
-    carrier_partial_score = _rate(row.get("carrier_partial_hit") is True for row in chain_available)
-    full_score = _rate(row.get("full_hit") is True for row in chain_available)
-    edge_endpoint_score = _rate(row.get("loc_hit") is True for row in propagation_rows)
-    edge_type_score = _rate(row.get("type_hit") is True for row in propagation_rows)
-    edge_carrier_score = _rate(row.get("carrier_hit") is True for row in propagation_rows)
-    edge_carrier_partial_score = _rate(row.get("carrier_partial_hit") is True for row in propagation_rows)
-    edge_full_score = _rate(row.get("full_hit") is True for row in propagation_rows)
-    all_norm_counts = _norm_counts([source_result, obligation_result, sink_result] + propagation_rows)
+    # The invariant graph remains frozen GT evidence, but propagation claims
+    # are intentionally outside the current reasoning score.  Existing
+    # analysis.json files may still contain a propagation array; retaining it
+    # in the artifact does not turn that optional explanation into a scored
+    # dimension or a source->root/source->sink penalty.
+    all_norm_counts = _norm_counts([source_result, obligation_result, sink_result])
     matched_location_norm_counts = _norm_counts_for_matched_locations(
-        [source_result, obligation_result, sink_result], propagation_rows
+        [source_result, obligation_result, sink_result], []
     )
     source_scores = _point_scores(source_result, require_relation=False)
     obligation_scores = _point_scores(obligation_result, require_relation=True)
-    sink_scores = _point_scores(sink_result, require_relation=True)
+    sink_scores = _point_scores(sink_result, require_relation=False)
     propagation_scores = {
-        "mode": "semantic_edge_unit",
-        "loc": loc_score,
-        "partial": partial_score,
-        "full": full_score,
-        "edge_diagnostics": {
-            "loc": edge_endpoint_score,
-            "type": edge_type_score,
-            "carrier": edge_carrier_score,
-            "carrier_partial": edge_carrier_partial_score,
-            "full": edge_full_score,
-            "exact_full": _rate(row.get("exact_full_hit") is True for row in propagation_rows),
-        },
+        "mode": "not_scored",
+        "loc": None,
+        "full": None,
+        "edge_diagnostics": None,
     }
     return {
-        "evaluation_protocol": "vuln-logic-invariant-reasoning-v2",
+        "evaluation_protocol": "vuln-logic-point-reasoning-v7",
         "sample_id": sample_id,
         "line_tolerance": line_tolerance,
         "dimension_scores": {
             "source": source_scores,
-            "safety_obligation": obligation_scores,
+            "root_cause": obligation_scores,
             "sink": sink_scores,
             "propagation": propagation_scores,
         },
         "source_loc_score": source_scores["loc"],
-        "source_partial_score": source_scores["partial"],
         "source_full_score": source_scores["full"],
         "obligation_loc_score": obligation_scores["loc"],
-        "obligation_partial_score": obligation_scores["partial"],
         "obligation_full_score": obligation_scores["full"],
+        "root_cause_loc_score": obligation_scores["loc"],
+        "root_cause_full_score": obligation_scores["full"],
         "sink_loc_score": sink_scores["loc"],
-        "sink_partial_score": sink_scores["partial"],
         "sink_full_score": sink_scores["full"],
-        "propagation_loc_score": loc_score,
-        "propagation_partial_score": partial_score,
-        "propagation_full_score": full_score,
-        "propagation_gap": (
-            loc_score - full_score
-            if loc_score is not None and full_score is not None
-            else None
-        ),
-        "propagation_total": len(chain_available),
-        "propagation_loc_hits": sum(row.get("loc_hit") is True for row in chain_available),
-        "propagation_partial_hits": sum(row.get("partial_hit") is True for row in chain_available),
-        "propagation_type_hits": sum(row.get("type_hit") is True for row in chain_available),
-        "propagation_carrier_hits": sum(row.get("carrier_hit") is True for row in chain_available),
-        "propagation_carrier_partial_hits": sum(row.get("carrier_partial_hit") is True for row in chain_available),
-        "propagation_exact_full_hits": sum(row.get("exact_full_hit") is True for row in chain_available),
-        "propagation_full_hits": sum(row.get("full_hit") is True for row in chain_available),
-        "propagation_edge_total": len(propagation_rows),
-        "propagation_edge_loc_score": edge_endpoint_score,
-        "propagation_edge_type_score": edge_type_score,
-        "propagation_edge_carrier_score": edge_carrier_score,
-        "propagation_edge_carrier_partial_score": edge_carrier_partial_score,
-        "propagation_edge_full_score": edge_full_score,
-        "propagation_edge_loc_hits": sum(row.get("loc_hit") is True for row in propagation_rows),
-        "propagation_edge_type_hits": sum(row.get("type_hit") is True for row in propagation_rows),
-        "propagation_edge_carrier_hits": sum(row.get("carrier_hit") is True for row in propagation_rows),
-        "propagation_edge_carrier_partial_hits": sum(row.get("carrier_partial_hit") is True for row in propagation_rows),
-        "propagation_edge_exact_full_hits": sum(row.get("exact_full_hit") is True for row in propagation_rows),
-        "propagation_edge_full_hits": sum(row.get("full_hit") is True for row in propagation_rows),
+        "propagation_evaluation_status": "not_scored",
         "norm_tier_counts": matched_location_norm_counts,
         "norm_unresolved_rate": (
             matched_location_norm_counts.get("unresolved", 0) / sum(matched_location_norm_counts.values())
@@ -471,10 +790,10 @@ def score_vuln_logic(
         ),
         "diagnostics": {
             "source": source_result,
-            "safety_obligation": obligation_result,
+            "root_cause": obligation_result,
             "sink": sink_result,
-            "propagation": chain_rows,
-            "propagation_edges": propagation_rows,
+            "propagation": [],
+            "propagation_edges": [],
         },
     }
 
@@ -490,6 +809,61 @@ def _first_node(nodes: list[dict[str, Any]], roles: set[str]) -> dict[str, Any] 
     return None
 
 
+def _select_role_node(
+    nodes: list[dict[str, Any]], roles: set[str], anchor: Any
+) -> dict[str, Any] | None:
+    candidates = [
+        node for node in nodes
+        if isinstance(node, dict) and str(node.get("role") or "") in roles
+    ]
+    if not candidates:
+        return None
+    if isinstance(anchor, dict):
+        anchor_loc = _loc(anchor)
+        located = [
+            node for node in candidates
+            if _location_matches(_loc(node), anchor_loc, DEFAULT_LINE_TOLERANCE)
+        ]
+        if located:
+            return located[0]
+    return candidates[0]
+
+
+def _select_reachable_role_node(
+    nodes: list[dict[str, Any]],
+    anchor: Any,
+    graph_edges: list[dict[str, Any]],
+    start_id: str,
+) -> dict[str, Any] | None:
+    """Select the anchor-compatible sink that closes the verified root path."""
+    candidates = [
+        node for node in nodes
+        if isinstance(node, dict) and str(node.get("role") or "") == "sink"
+    ]
+    if not candidates:
+        return None
+    located = candidates
+    if isinstance(anchor, dict):
+        anchor_loc = _loc(anchor)
+        same_location = [
+            node for node in candidates
+            if _location_matches(_loc(node), anchor_loc, DEFAULT_LINE_TOLERANCE)
+        ]
+        if same_location:
+            located = same_location
+    reachable = [
+        node for node in located
+        if _edges_on_any_path(graph_edges, start_id, _node_id(node))
+    ]
+    if reachable:
+        return reachable[0]
+    reachable = [
+        node for node in candidates
+        if _edges_on_any_path(graph_edges, start_id, _node_id(node))
+    ]
+    return (reachable or located or candidates)[0]
+
+
 def _score(result: dict[str, Any]) -> int | None:
     if result.get("available") is False:
         return None
@@ -502,23 +876,28 @@ def _bool_score(value: Any, *, available: bool = True) -> int | None:
     return int(value is True)
 
 
-def _point_scores(result: dict[str, Any], *, require_relation: bool) -> dict[str, int | None]:
+def _point_scores(result: dict[str, Any], *, require_relation: bool) -> dict[str, Any]:
     available = result.get("available") is not False
     relation = result.get("relation_match") if isinstance(result.get("relation_match"), dict) else {}
     operand = result.get("operand_match") if isinstance(result.get("operand_match"), dict) else {}
-    partial = bool(
+    full_operands = bool(
         result.get("location_match") is True
-        and operand.get("partial_matched") is True
+        and operand.get("matched") is True
     )
     relation_required = bool(require_relation and relation.get("required") is not False)
     full = bool(
-        partial
+        full_operands
         and (not relation_required or relation.get("matched") is True)
     )
     return {
         "loc": _bool_score(result.get("location_match"), available=available),
-        "partial": None if not require_relation else _bool_score(partial, available=available),
         "full": _bool_score(full, available=available),
+        "operands": {
+            "matching": operand.get("matching"),
+            "recall": operand.get("operand_recall"),
+            "precision": operand.get("operand_precision"),
+            "extra_count": operand.get("extra_agent_operand_count"),
+        },
     }
 
 
@@ -567,8 +946,34 @@ def _location_matches(gt: Location, agent: Location, tolerance: int) -> bool:
         line_match = abs(gt.line - agent.line) <= tolerance
     return (
         _file_matches(gt.file, agent.file)
-        and _norm_function(gt.function) == _norm_function(agent.function)
+        and _function_matches(gt.function, agent.function)
         and line_match
+    )
+
+
+def _function_matches(left: Any, right: Any) -> bool:
+    """Match an unqualified subject method only to its exact scoped method."""
+    a, b = _norm_function(left), _norm_function(right)
+    if a == b:
+        return True
+    if "::" not in a and "::" in b:
+        return b.rsplit("::", 1)[-1] == a
+    if "::" in a and "::" not in b:
+        return a.rsplit("::", 1)[-1] == b
+    return False
+
+
+def _location_matches_any(
+    gt_node: dict[str, Any] | None,
+    agent_point: Any,
+    tolerance: int,
+) -> bool:
+    """Match an agent location against the primary GT anchor or its aliases."""
+    if not isinstance(gt_node, dict) or not isinstance(agent_point, dict):
+        return False
+    return any(
+        _location_matches(_loc(variant), _loc(agent_point), tolerance)
+        for variant in _anchor_variants(gt_node)
     )
 
 
@@ -580,6 +985,7 @@ def _match_point(
     line_tolerance: int,
     require_relation: bool,
     allow_flipped_relation: bool,
+    allow_complement_relation: bool = False,
 ) -> dict[str, Any]:
     if gt_node is None:
         return {"available": False, "hit": None, "reason": "gt_node_missing"}
@@ -590,75 +996,85 @@ def _match_point(
             "gt": _node_summary(gt_node),
             "reason": "agent_point_missing",
         }
-    loc_match = _location_matches(_loc(gt_node), _loc(agent_point), line_tolerance)
-    operand_match = _match_all_operands(
-        gt_node.get("operands") or [], agent_point.get("operands") or [], normalizer
-    )
-    relation_match = {"required": False, "matched": None}
-    if require_relation:
-        relation_match = _match_relation(
-            gt_node.get("relation"),
-            agent_point.get("relation"),
-            normalizer,
-            allow_flipped=allow_flipped_relation,
+    candidates = []
+    for variant in _anchor_variants(gt_node):
+        loc_match = _location_matches(_loc(variant), _loc(agent_point), line_tolerance)
+        operand_match = _match_all_operands(
+            variant.get("operands") or [], agent_point.get("operands") or [], normalizer
         )
-    relation_required = bool(require_relation and relation_match.get("required") is not False)
-    exact_hit = bool(
-        loc_match
-        and operand_match.get("matched")
-        and (not relation_required or relation_match.get("matched"))
+        relation_match = {"required": False, "matched": None}
+        if require_relation:
+            relation_match = _match_relation(
+                variant.get("relation"),
+                agent_point.get("relation"),
+                normalizer,
+                allow_flipped=allow_flipped_relation,
+                allow_complement=allow_complement_relation,
+            )
+        relation_required = bool(require_relation and relation_match.get("required") is not False)
+        exact_hit = bool(
+            loc_match
+            and operand_match.get("matched")
+            and (not relation_required or relation_match.get("matched"))
+        )
+        relation_operands_match = bool(
+            isinstance(relation_match, dict)
+            and relation_match.get("operand_matched") is True
+        )
+        semantic_operand_hit = bool(
+            operand_match.get("matched")
+            or (relation_required and relation_operands_match)
+        )
+        semantic_hit = bool(
+            loc_match
+            and semantic_operand_hit
+            and (not relation_required or relation_match.get("matched"))
+        )
+        candidates.append({
+            "available": True,
+            "hit": semantic_hit,
+            "exact_hit": exact_hit,
+            "location_match": loc_match,
+            "operand_match": operand_match,
+            "relation_match": relation_match,
+            "gt": _node_summary(variant),
+            "agent": _point_summary(agent_point),
+            "anchor_origin": variant.get("_anchor_origin", "verified_invariant"),
+        })
+    if not candidates:
+        return {"available": True, "hit": False, "reason": "gt_anchor_missing"}
+    # Prefer the strongest semantic match, then a location-only match.  The
+    # invariant variant wins only when both candidates are otherwise equal so
+    # existing reports remain stable for aligned packages.
+    return max(
+        candidates,
+        key=lambda item: (
+            int(item.get("exact_hit") is True),
+            int(item.get("hit") is True),
+            int(item.get("location_match") is True),
+            int(item.get("anchor_origin") == "verified_invariant"),
+        ),
     )
-    relation_operands_match = bool(
-        isinstance(relation_match, dict)
-        and relation_match.get("operand_matched") is True
-    )
-    semantic_operand_hit = bool(
-        operand_match.get("partial_matched")
-        or (relation_required and relation_operands_match)
-    )
-    semantic_hit = bool(
-        loc_match
-        and semantic_operand_hit
-        and (not relation_required or relation_match.get("matched"))
-    )
-    return {
-        "available": True,
-        "hit": semantic_hit,
-        "exact_hit": exact_hit,
-        "location_match": loc_match,
-        "operand_match": operand_match,
-        "relation_match": relation_match,
-        "gt": _node_summary(gt_node),
-        "agent": _point_summary(agent_point),
-    }
 
 
 def _match_propagation_chains(
-    source: dict[str, Any] | None,
     obligation: dict[str, Any] | None,
     sink: dict[str, Any] | None,
     gt_edges: list[dict[str, Any]],
     node_by_id: dict[str, dict[str, Any]],
-    gt: dict[str, Any],
     agent_edges: Any,
     normalizer: ExpressionNormalizer,
     line_tolerance: int,
 ) -> list[dict[str, Any]]:
-    chains = [
-        ("source_to_obligation", source, obligation),
-        ("obligation_to_sink", obligation, sink),
-        ("source_to_sink", source, sink),
-    ]
+    chains = [("root_to_sink", obligation, sink)]
     chain_nodes = {
         _node_id(item): item
-        for item in (source, obligation, sink)
+        for item in (obligation, sink)
         if _node_id(item)
     }
     graph_nodes = dict(node_by_id)
     graph_nodes.update(chain_nodes)
-    graph_nodes.update(_fine_trace_nodes(gt))
     gt_graph_edges = _graph_edges_from_gt(gt_edges, node_by_id)
-    gt_graph_edges.extend(_graph_edges_from_fine_trace(gt, chain_nodes, line_tolerance))
     agent_graph_edges = _graph_edges_from_agent(agent_edges, graph_nodes, line_tolerance)
     rows = []
     for name, start_node, end_node in chains:
@@ -669,7 +1085,6 @@ def _match_propagation_chains(
                 "chain": name,
                 "available": False,
                 "loc_hit": None,
-                "partial_hit": None,
                 "full_hit": None,
                 "reason": "gt_chain_endpoint_missing",
             })
@@ -680,7 +1095,6 @@ def _match_propagation_chains(
                 "chain": name,
                 "available": False,
                 "loc_hit": None,
-                "partial_hit": None,
                 "full_hit": None,
                 "reason": "gt_chain_path_missing",
                 "gt": {
@@ -695,35 +1109,30 @@ def _match_propagation_chains(
         loc_hit = bool(agent_chain_edges)
         gt_types = _edge_types(gt_chain_edges)
         agent_types = _edge_types(agent_chain_edges)
-        # A semantic propagation unit is not a full data-flow proof.  The GT
-        # fine trace may contain several data/control/order facts along the
-        # path, while a model claim usually states the key edge it understood.
-        # Therefore type/carrier/relation matching is existential within the
-        # located chain, with recall details preserved for diagnostics.
+        # Propagation is a connected root-to-sink path over verified invariant
+        # edges. Edge type is retained as a diagnostic; carriers and relations
+        # are all required for the semantic score.
         type_hit = bool(gt_types and agent_types and (gt_types & agent_types))
         gt_carriers = _edge_carriers(gt_chain_edges)
         agent_carriers = _edge_carriers(agent_chain_edges)
-        carrier_match = _match_any_operand(gt_carriers, agent_carriers, normalizer)
+        carrier_match = _match_all_operands(gt_carriers, agent_carriers, normalizer)
         relation_match = _match_chain_relations(gt_chain_edges, agent_chain_edges, normalizer)
         relation_required = relation_match.get("required") is True
         relation_hit = (
             relation_match.get("matched") is True if relation_required else True
         )
-        partial_hit = bool(loc_hit and carrier_match.get("partial_matched"))
         exact_full_hit = bool(
             loc_hit
             and carrier_match.get("matched")
             and relation_hit
         )
-        full_hit = bool(partial_hit and relation_hit)
+        full_hit = exact_full_hit
         rows.append({
             "chain": name,
             "available": True,
             "loc_hit": loc_hit,
-            "partial_hit": partial_hit,
             "type_hit": type_hit,
             "carrier_hit": carrier_match.get("matched") is True,
-            "carrier_partial_hit": carrier_match.get("partial_matched") is True,
             "relation_hit": (
                 relation_match.get("matched") is True
                 if relation_required
@@ -738,9 +1147,8 @@ def _match_propagation_chains(
                 "to": _node_summary(end_node or {}),
                 "types": sorted(gt_types),
                 "carriers": gt_carriers,
-                "carrier_match_mode": "any_key_carrier",
-                "headline_partial": "loc_plus_carrier_operand",
-                "headline_full": "loc_plus_carrier_operand_plus_relation",
+                "carrier_match_mode": "all_invariant_carriers",
+                "headline_full": "connected_loc_plus_all_carriers_plus_relations",
                 "edges": [_edge_summary(edge) for edge in gt_chain_edges],
             },
             "agent": {
@@ -760,15 +1168,37 @@ def _node_id(node: dict[str, Any] | None) -> str:
 
 def _chain_anchor_node(
     anchor: Any,
-    fallback: dict[str, Any] | None,
+    invariant_node: dict[str, Any] | None,
     role: str,
 ) -> dict[str, Any] | None:
     if not isinstance(anchor, dict):
-        return fallback
-    node = dict(fallback or {})
+        return invariant_node
+    node = dict(invariant_node or {})
     anchor_operands = anchor.get("operands") or _split_anchor_var(anchor.get("var"))
+    # Keep the semantic/source-level anchor and the executable invariant anchor
+    # as explicit GT variants when they differ.  A few migrated packages have
+    # an assertion event at a nearby statement (or at a different runtime
+    # event) while the top-level fine-trace anchor names the vulnerability
+    # statement.  Silently selecting only the invariant made a subject that
+    # reported the top-level coordinate look wrong.  Both variants remain
+    # strict file/function/line candidates; the top-level anchor is only a
+    # point-score alias and is never used to build a propagation graph.
+    if isinstance(invariant_node, dict):
+        invariant_variant = dict(invariant_node)
+        invariant_variant.pop("_anchor_variants", None)
+        invariant_variant["_anchor_origin"] = "verified_invariant"
+        semantic_variant = dict(anchor)
+        semantic_variant.update({
+            "invariant_id": invariant_variant.get("invariant_id") or _chain_anchor_id(role),
+            "role": role,
+            "_anchor_origin": "ground_truth",
+        })
+        node["_anchor_variants"] = [invariant_variant, semantic_variant]
     node.update({
-        "invariant_id": _chain_anchor_id(role),
+        # Keep the real verified invariant id. Synthetic endpoint ids would
+        # disconnect the invariant graph and accidentally reintroduce the old
+        # Do not replace this with a synthetic endpoint id.
+        "invariant_id": str(node.get("invariant_id") or _chain_anchor_id(role)),
         "role": role,
         "file": node.get("file") or anchor.get("file"),
         "function": node.get("function") or anchor.get("function"),
@@ -776,11 +1206,21 @@ def _chain_anchor_node(
         "line_end": node.get("line_end") if node.get("line_end") is not None else anchor.get("line_end"),
         "operands": node.get("operands") or anchor_operands,
         "relation": node.get("relation") or anchor.get("relation"),
-        "trace_step": node.get("trace_step") or anchor.get("trace_step"),
-        "fine_trace_step": node.get("fine_trace_step") or anchor.get("trace_step"),
         "code": node.get("code") or anchor.get("code"),
     })
     return node
+
+
+def _anchor_variants(node: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Return the frozen GT variants accepted for one chain endpoint."""
+    if not isinstance(node, dict):
+        return []
+    variants = node.get("_anchor_variants")
+    if isinstance(variants, list):
+        usable = [item for item in variants if isinstance(item, dict)]
+        if usable:
+            return usable
+    return [node]
 
 
 def _chain_anchor_id(role: str) -> str:
@@ -815,174 +1255,6 @@ def _graph_edges_from_gt(
                 "relation": edge.get("relation"),
                 "invariant_id": edge.get("invariant_id"),
             })
-    return rows
-
-
-def _graph_edges_from_fine_trace(
-    gt: dict[str, Any],
-    chain_nodes: dict[str, dict[str, Any]],
-    line_tolerance: int,
-) -> list[dict[str, Any]]:
-    fine_trace = gt.get("fine_trace")
-    if not isinstance(fine_trace, list):
-        return []
-    step_by_num = {
-        item.get("step"): item
-        for item in fine_trace
-        if isinstance(item, dict) and isinstance(item.get("step"), int)
-    }
-    node_steps = {
-        node_id: _trace_steps_for_node(node, step_by_num, line_tolerance)
-        for node_id, node in chain_nodes.items()
-    }
-    step_nodes: dict[int, list[str]] = {}
-    for node_id, steps in node_steps.items():
-        for step in steps:
-            step_nodes.setdefault(step, []).append(node_id)
-
-    rows: list[dict[str, Any]] = []
-    for step_num, item in step_by_num.items():
-        deps = item.get("depends_on")
-        if not isinstance(deps, list):
-            continue
-        to_nodes = step_nodes.get(step_num, [])
-        for dep in deps:
-            if not isinstance(dep, dict):
-                continue
-            dep_step = dep.get("on")
-            if not isinstance(dep_step, int):
-                continue
-            dep_item = step_by_num.get(dep_step) or {}
-            dep_type = str(dep.get("type") or "")
-            via = str(dep.get("via") or "").strip()
-            carriers = [via] if via else []
-            for from_node in step_nodes.get(dep_step, []):
-                for to_node in to_nodes:
-                    rows.append({
-                        "from": from_node,
-                        "to": to_node,
-                        "type": dep_type,
-                        "carriers": carriers,
-                        "relation": None,
-                        "source": "fine_trace",
-                        "from_step": dep_step,
-                        "to_step": step_num,
-                    })
-            for start_id, start_steps in node_steps.items():
-                if dep_step not in start_steps:
-                    continue
-                for end_id, end_steps in node_steps.items():
-                    if step_num not in end_steps:
-                        continue
-                    rows.append({
-                        "from": start_id,
-                        "to": end_id,
-                        "type": dep_type,
-                        "carriers": carriers,
-                        "relation": None,
-                        "source": "fine_trace",
-                        "from_step": dep_step,
-                        "to_step": step_num,
-                    })
-            if not to_nodes:
-                # Keep the fine-trace DAG traversable even when an intermediate
-                # step is not materialized as an invariant node.
-                intermediate_id = _fine_step_id(step_num)
-                for from_node in step_nodes.get(dep_step, []):
-                    rows.append({
-                        "from": from_node,
-                        "to": intermediate_id,
-                        "type": dep_type,
-                        "carriers": carriers,
-                        "relation": None,
-                        "source": "fine_trace",
-                        "from_step": dep_step,
-                        "to_step": step_num,
-                    })
-            if not step_nodes.get(dep_step):
-                intermediate_id = _fine_step_id(dep_step)
-                for to_node in to_nodes:
-                    rows.append({
-                        "from": intermediate_id,
-                        "to": to_node,
-                        "type": dep_type,
-                        "carriers": carriers,
-                        "relation": None,
-                        "source": "fine_trace",
-                        "from_step": dep_step,
-                        "to_step": step_num,
-                    })
-            if not step_nodes.get(dep_step) and not to_nodes:
-                rows.append({
-                    "from": _fine_step_id(dep_step),
-                    "to": _fine_step_id(step_num),
-                    "type": dep_type,
-                    "carriers": carriers,
-                    "relation": None,
-                    "source": "fine_trace",
-                    "from_step": dep_step,
-                    "to_step": step_num,
-                    "from_var": dep_item.get("var"),
-                    "to_var": item.get("var"),
-                })
-    return _dedupe_graph_edges(rows)
-
-
-def _fine_trace_nodes(gt: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    fine_trace = gt.get("fine_trace")
-    if not isinstance(fine_trace, list):
-        return {}
-    rows: dict[str, dict[str, Any]] = {}
-    for item in fine_trace:
-        if not isinstance(item, dict) or not isinstance(item.get("step"), int):
-            continue
-        node = dict(item)
-        node["invariant_id"] = _fine_step_id(item["step"])
-        node.setdefault("role", "intermediate")
-        node["operands"] = _split_anchor_var(item.get("var"))
-        rows[node["invariant_id"]] = node
-    return rows
-
-
-def _trace_steps_for_node(
-    node: dict[str, Any],
-    step_by_num: dict[int, dict[str, Any]],
-    line_tolerance: int,
-) -> list[int]:
-    explicit = node.get("trace_step")
-    if isinstance(explicit, int) and explicit in step_by_num:
-        return [explicit]
-    explicit = node.get("fine_trace_step")
-    if isinstance(explicit, int) and explicit in step_by_num:
-        return [explicit]
-    return [
-        step
-        for step, item in step_by_num.items()
-        if _location_matches(_loc(node), _loc(item), line_tolerance)
-    ]
-
-
-def _fine_step_id(step: int) -> str:
-    return f"__gt_fine_step_{step}__"
-
-
-def _dedupe_graph_edges(edges: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    rows = []
-    seen: set[tuple[Any, ...]] = set()
-    for edge in edges:
-        key = (
-            edge.get("from"),
-            edge.get("to"),
-            edge.get("type"),
-            tuple(edge.get("carriers") or []),
-            edge.get("source"),
-            edge.get("from_step"),
-            edge.get("to_step"),
-        )
-        if key in seen:
-            continue
-        seen.add(key)
-        rows.append(edge)
     return rows
 
 
@@ -1021,7 +1293,7 @@ def _matching_node_ids(
     return [
         node_id
         for node_id, node in node_by_id.items()
-        if _location_matches(_loc(node), _loc(point), line_tolerance)
+        if _location_matches_any(node, point, line_tolerance)
     ]
 
 
@@ -1049,7 +1321,7 @@ def _agent_edges_in_gt_segment(
     start_id: str,
     end_id: str,
 ) -> list[dict[str, Any]]:
-    """Return model edges that fall inside a GT semantic segment."""
+    """Return only model edges on a connected root-to-sink segment."""
     if not agent_edges:
         return []
     forward = _reachable_from(gt_segment_edges, start_id)
@@ -1057,11 +1329,22 @@ def _agent_edges_in_gt_segment(
     segment_nodes = forward & backward
     if not segment_nodes:
         return []
+    # A collection of individually plausible edges is not a causal path.  The
+    # submitted graph must itself connect the selected invariant root to sink.
+    if end_id not in _reachable_from(agent_edges, start_id):
+        return []
+    agent_forward = _reachable_from(agent_edges, start_id)
+    agent_backward = _can_reach(agent_edges, end_id)
     rows = []
     for edge in agent_edges:
         from_id = str(edge.get("from") or "")
         to_id = str(edge.get("to") or "")
-        if from_id not in segment_nodes or to_id not in segment_nodes:
+        if (
+            from_id not in segment_nodes
+            or to_id not in segment_nodes
+            or from_id not in agent_forward
+            or to_id not in agent_backward
+        ):
             continue
         if from_id == to_id or to_id in _reachable_from(gt_segment_edges, from_id):
             rows.append(edge)
@@ -1138,22 +1421,19 @@ def _match_chain_relations(
                 gt_relation,
                 agent_relation,
                 normalizer,
-                allow_flipped=False,
+                allow_flipped=True,
+                allow_complement=True,
             )
             for agent_relation in agent_relations
         ]
         rows.append({
             "gt_relation": gt_relation,
             "matched": any(item.get("matched") is True for item in comparisons),
-            "operand_partial_matched": any(
-                item.get("operand_partial_matched") is True for item in comparisons
-            ),
             "comparisons": comparisons,
         })
     return {
         "required": True,
         "matched": all(row["matched"] for row in rows),
-        "operand_partial_matched": all(row["operand_partial_matched"] for row in rows),
         "details": rows,
     }
 
@@ -1195,8 +1475,8 @@ def _match_edge(
     for index, agent in enumerate(agents):
         if not isinstance(agent, dict):
             continue
-        from_match = _location_matches(_loc(from_node), _loc(agent.get("from")), line_tolerance)
-        to_match = _location_matches(_loc(to_node), _loc(agent.get("to")), line_tolerance)
+        from_match = _location_matches_any(from_node, agent.get("from"), line_tolerance)
+        to_match = _location_matches_any(to_node, agent.get("to"), line_tolerance)
         loc_hit = bool(from_match and to_match)
         if not loc_hit:
             continue
@@ -1210,7 +1490,8 @@ def _match_edge(
             gt_edge.get("relation"),
             agent.get("relation"),
             normalizer,
-            allow_flipped=False,
+            allow_flipped=True,
+            allow_complement=True,
         ) if isinstance(gt_edge.get("relation"), dict) and isinstance(agent.get("relation"), dict) else None
         candidate = {
             "agent_index": index,
@@ -1227,12 +1508,11 @@ def _match_edge(
         )
         if carrier_match.get("matched") and relation_hit:
             exact_full_candidates.append(candidate)
-        if carrier_match.get("partial_matched") and relation_hit:
+        if carrier_match.get("matched") and relation_hit:
             full_candidates.append(candidate)
     best_loc = loc_candidates[0] if loc_candidates else None
     best_type = _best_candidate(loc_candidates, "type_match")
     best_carrier = _best_carrier_candidate(loc_candidates)
-    best_carrier_partial = _best_carrier_candidate(loc_candidates, partial=True)
     best_exact_full = exact_full_candidates[0] if exact_full_candidates else None
     best_full = full_candidates[0] if full_candidates else None
     return {
@@ -1241,13 +1521,11 @@ def _match_edge(
         "loc_hit": bool(loc_candidates),
         "type_hit": bool(best_type),
         "carrier_hit": bool(best_carrier),
-        "carrier_partial_hit": bool(best_carrier_partial),
         "exact_full_hit": bool(exact_full_candidates),
         "full_hit": bool(full_candidates),
         "best_loc": best_loc,
         "best_type": best_type,
         "best_carrier": best_carrier,
-        "best_carrier_partial": best_carrier_partial,
         "best_exact_full": best_exact_full,
         "best_full": best_full,
         "gt": {
@@ -1267,50 +1545,110 @@ def _match_all_operands(
 ) -> dict[str, Any]:
     gt_items = [str(item).strip() for item in (gt_operands or []) if str(item).strip()]
     agent_items = [str(item).strip() for item in (agent_operands or []) if str(item).strip()]
-    rows = []
+    comparisons = []
     for gt_operand in gt_items:
-        comparisons = [
-            normalizer.compare(gt_operand, agent_operand)
-            for agent_operand in agent_items
+        row = []
+        for agent_operand in agent_items:
+            # This includes explicit GT wrapper aliases and the conservative
+            # object projection.  _match_relation intentionally continues to
+            # call compare(), so wrapper aliases cannot alter relation
+            # semantics.
+            comparison = normalizer.compare_operand(gt_operand, agent_operand)
+            row.append(comparison)
+        comparisons.append(row)
+
+    # Match each operand occurrence at most once.  The old implementation
+    # independently selected the best agent operand for every GT operand, so a
+    # single broad/aliased expression could satisfy multiple GT operands.  A
+    # deterministic augmenting-path matching preserves the existing
+    # GT-subset policy while enforcing one-to-one assignment and maximizing
+    # cardinality.
+    priority = ExpressionNormalizer._TIER_PRIORITY
+    adjacency = []
+    for rows in comparisons:
+        candidates = [
+            (index, row)
+            for index, row in enumerate(rows)
+            if row.get("matched") is True
         ]
-        hard_match = _best_match(comparisons, allow_partial=False)
-        partial_match = _best_match(comparisons, allow_partial=True)
+        candidates.sort(
+            key=lambda item: (
+                priority.get(str(item[1].get("norm_tier")), 99),
+                item[0],
+            )
+        )
+        adjacency.append(candidates)
+
+    agent_to_gt: dict[int, int] = {}
+
+    def assign(gt_index: int, visited: set[int]) -> bool:
+        for agent_index, _comparison in adjacency[gt_index]:
+            if agent_index in visited:
+                continue
+            visited.add(agent_index)
+            previous = agent_to_gt.get(agent_index)
+            if previous is None or assign(previous, visited):
+                agent_to_gt[agent_index] = gt_index
+                return True
+        return False
+
+    # Constrained GT operands go first.  This makes the result deterministic
+    # and avoids spending a flexible agent operand before a constrained one.
+    assignment_order = sorted(
+        range(len(gt_items)),
+        key=lambda index: (len(adjacency[index]), index),
+    )
+    for gt_index in assignment_order:
+        assign(gt_index, set())
+
+    gt_to_agent = {
+        gt_index: agent_index
+        for agent_index, gt_index in agent_to_gt.items()
+    }
+    used_agent_indices = set(agent_to_gt)
+    rows = []
+    for gt_index, gt_operand in enumerate(gt_items):
+        agent_index = gt_to_agent.get(gt_index)
+        comparison = (
+            comparisons[gt_index][agent_index]
+            if agent_index is not None
+            else None
+        )
         rows.append({
             "gt_operand": gt_operand,
-            "matched": bool(hard_match and hard_match.get("matched")),
-            "partial_matched": bool(partial_match and partial_match.get("matched")),
-            "norm_tier": hard_match.get("norm_tier") if hard_match else "unresolved",
-            "partial_norm_tier": partial_match.get("norm_tier") if partial_match else "unresolved",
-            "agent_operand": hard_match.get("right") if hard_match else None,
-            "partial_agent_operand": partial_match.get("right") if partial_match else None,
+            "matched": comparison is not None and comparison.get("matched") is True,
+            "norm_tier": comparison.get("norm_tier") if comparison else "unresolved",
+            "agent_operand": (
+                agent_items[agent_index]
+                if agent_index is not None
+                else None
+            ),
+            "agent_index": agent_index,
         })
+    extra_agent_indices = [
+        index for index in range(len(agent_items))
+        if index not in used_agent_indices
+    ]
+    extra_agent_operands = [agent_items[index] for index in extra_agent_indices]
+    matched_count = sum(row["matched"] for row in rows)
     return {
         "matched": bool(gt_items) and all(row["matched"] for row in rows),
-        "partial_matched": bool(gt_items) and all(row["partial_matched"] for row in rows),
-        "matched_count": sum(row["matched"] for row in rows),
-        "partial_matched_count": sum(row["partial_matched"] for row in rows),
+        "matched_count": matched_count,
         "total": len(rows),
         "gt_operands": gt_items,
         "agent_operands": agent_items,
         "details": rows,
+        "matching": "one_to_one",
+        "used_agent_indices": sorted(used_agent_indices),
+        "extra_agent_operands": extra_agent_operands,
+        "extra_agent_operand_count": len(extra_agent_operands),
+        "operand_recall": matched_count / len(gt_items) if gt_items else None,
+        "operand_precision": (
+            matched_count / len(agent_items)
+            if agent_items
+            else None
+        ),
     }
-
-
-def _match_any_operand(
-    gt_operands: Any,
-    agent_operands: Any,
-    normalizer: ExpressionNormalizer,
-) -> dict[str, Any]:
-    result = _match_all_operands(gt_operands, agent_operands, normalizer)
-    total = int(result.get("total") or 0)
-    matched_count = int(result.get("matched_count") or 0)
-    partial_matched_count = int(result.get("partial_matched_count") or 0)
-    result["match_policy"] = "any"
-    result["matched"] = bool(total and matched_count > 0)
-    result["partial_matched"] = bool(total and partial_matched_count > 0)
-    result["recall"] = matched_count / total if total else None
-    result["partial_recall"] = partial_matched_count / total if total else None
-    return result
 
 
 def _match_relation(
@@ -1319,113 +1657,235 @@ def _match_relation(
     normalizer: ExpressionNormalizer,
     *,
     allow_flipped: bool,
+    allow_complement: bool = True,
 ) -> dict[str, Any]:
-    if not isinstance(gt_relation, dict):
-        return {"required": True, "matched": False, "reason": "gt_relation_missing"}
-    if _is_identity_relation(gt_relation, normalizer):
+    if gt_relation is None:
         return {
             "required": False,
             "matched": None,
-            "mode": "gt_identity_relation_unscored",
-            "reason": "gt_identity_relation_unscored",
-            "gt_op": str(gt_relation.get("op") or ""),
-            "agent_op": str((agent_relation or {}).get("op") or "")
-            if isinstance(agent_relation, dict)
-            else "",
+            "reason": "gt_relation_unavailable",
         }
+    if not isinstance(gt_relation, dict):
+        return {"required": True, "matched": False, "reason": "gt_relation_missing"}
     if not isinstance(agent_relation, dict):
         return {"required": True, "matched": False, "reason": "agent_relation_missing"}
     gt_op = str(gt_relation.get("op") or "")
     agent_op = str(agent_relation.get("op") or "")
-    exact_left = normalizer.compare(gt_relation.get("left"), agent_relation.get("left"))
-    exact_right = normalizer.compare(gt_relation.get("right"), agent_relation.get("right"))
-    exact_operands = bool(
-        _is_hard_match(exact_left) and _is_hard_match(exact_right)
+    direct_left = normalizer.compare(gt_relation.get("left"), agent_relation.get("left"))
+    direct_right = normalizer.compare(gt_relation.get("right"), agent_relation.get("right"))
+    direct_operands = bool(
+        _is_hard_match(direct_left) and _is_hard_match(direct_right)
     )
-    exact_partial_operands = bool(exact_left["matched"] and exact_right["matched"])
-    exact = bool(gt_op == agent_op and exact_operands)
-    flipped_left = flipped_right = {"matched": False, "norm_tier": "unresolved"}
-    flipped = False
-    flipped_partial_operands = False
-    identity_equiv = False
+    swapped_left = swapped_right = {"matched": False, "norm_tier": "unresolved"}
+    swapped_operands = False
     if allow_flipped and gt_op in FLIPPED_OPS:
-        flipped_left = normalizer.compare(gt_relation.get("left"), agent_relation.get("right"))
-        flipped_right = normalizer.compare(gt_relation.get("right"), agent_relation.get("left"))
-        flipped_operands = bool(
-            _is_hard_match(flipped_left) and _is_hard_match(flipped_right)
+        swapped_left = normalizer.compare(gt_relation.get("left"), agent_relation.get("right"))
+        swapped_right = normalizer.compare(gt_relation.get("right"), agent_relation.get("left"))
+        swapped_operands = bool(
+            _is_hard_match(swapped_left) and _is_hard_match(swapped_right)
         )
-        flipped_partial_operands = bool(flipped_left["matched"] and flipped_right["matched"])
-        flipped = bool(
-            FLIPPED_OPS[gt_op] == agent_op
-            and flipped_operands
+    direct_exact = bool(gt_op == agent_op and direct_operands)
+    swapped_exact = bool(
+        allow_flipped
+        and gt_op in FLIPPED_OPS
+        and FLIPPED_OPS[gt_op] == agent_op
+        and swapped_operands
+    )
+    complement = bool(
+        allow_complement
+        and gt_op in COMPLEMENT_OPS
+        and COMPLEMENT_OPS[gt_op] == agent_op
+        and direct_operands
+    )
+    complement_swapped = bool(
+        allow_complement
+        and allow_flipped
+        and gt_op in COMPLEMENT_OPS
+        and gt_op in FLIPPED_OPS
+        and FLIPPED_OPS[COMPLEMENT_OPS[gt_op]] == agent_op
+        and swapped_operands
+    )
+    direct_integer_equivalent = _integer_relation_equivalent(
+        gt_op,
+        gt_relation.get("left"),
+        gt_relation.get("right"),
+        agent_op,
+        agent_relation.get("left"),
+        agent_relation.get("right"),
+        normalizer,
+    )
+    flipped_integer_equivalent = bool(
+        allow_flipped
+        and agent_op in FLIPPED_OPS
+        and _integer_relation_equivalent(
+            gt_op,
+            gt_relation.get("left"),
+            gt_relation.get("right"),
+            FLIPPED_OPS[agent_op],
+            agent_relation.get("right"),
+            agent_relation.get("left"),
+            normalizer,
         )
-    if gt_op in IDENTITY_OPS and agent_op in IDENTITY_OPS:
-        identity_equiv = bool(exact_operands)
-        if not identity_equiv:
-            if flipped_left.get("norm_tier") == "unresolved":
-                flipped_left = normalizer.compare(gt_relation.get("left"), agent_relation.get("right"))
-                flipped_right = normalizer.compare(gt_relation.get("right"), agent_relation.get("left"))
-                flipped_partial_operands = bool(flipped_left["matched"] and flipped_right["matched"])
-            identity_equiv = bool(_is_hard_match(flipped_left) and _is_hard_match(flipped_right))
-    operand_matched = exact_operands or (flipped if allow_flipped else False)
-    operand_partial_matched = exact_partial_operands or flipped_partial_operands
-    partial_equiv = bool(
-        (gt_op == agent_op and exact_partial_operands)
-        or (
-            allow_flipped
-            and gt_op in FLIPPED_OPS
-            and FLIPPED_OPS[gt_op] == agent_op
-            and flipped_partial_operands
+    )
+    direct = direct_exact or direct_integer_equivalent
+    swapped = swapped_exact or flipped_integer_equivalent
+    mode = (
+        "direct"
+        if direct_exact
+        else (
+            "integer_equivalent"
+            if direct_integer_equivalent
+            else (
+                "swapped"
+                if swapped_exact
+                else (
+                    "integer_equivalent_flipped"
+                    if flipped_integer_equivalent
+                    else (
+                        "complement"
+                        if complement
+                        else ("complement_swapped" if complement_swapped else "miss")
+                    )
+                )
+            )
         )
-        or (
-            gt_op in IDENTITY_OPS
-            and agent_op in IDENTITY_OPS
-            and operand_partial_matched
-        )
+    )
+    operand_matched = bool(
+        direct_operands
+        or (allow_flipped and swapped_operands)
+        or direct_integer_equivalent
+        or flipped_integer_equivalent
     )
     return {
         "required": True,
-        "matched": exact or flipped or identity_equiv or partial_equiv,
-        "mode": (
+        "matched": mode != "miss",
+        "mode": mode,
+        "match_tier": (
             "exact"
-            if exact
-            else (
-                "flipped"
-                if flipped
-                else (
-                    "identity_equiv"
-                    if identity_equiv
-                    else ("partial_equiv" if partial_equiv else "miss")
-                )
-            )
+            if direct_exact or swapped_exact or complement or complement_swapped
+            else ("integer_equivalent" if direct_integer_equivalent or flipped_integer_equivalent else None)
         ),
-        "op_match": gt_op == agent_op or identity_equiv,
-        "operand_matched": operand_matched or identity_equiv,
-        "operand_partial_matched": operand_partial_matched or identity_equiv,
-        "partial_equiv_matched": partial_equiv,
+        "op_match": gt_op == agent_op,
+        "operand_matched": operand_matched,
         "gt_op": gt_op,
         "agent_op": agent_op,
+        "logical_op_match": mode != "miss",
         "exact": {
-            "matched": exact,
-            "left": exact_left,
-            "right": exact_right,
+            "matched": direct_exact,
+            "left": direct_left,
+            "right": direct_right,
+        },
+        "direct": {
+            "matched": direct,
+            "left": direct_left,
+            "right": direct_right,
         },
         "flipped": {
-            "matched": flipped,
-            "left": flipped_left,
-            "right": flipped_right,
+            "matched": swapped_exact,
+            "left": swapped_left,
+            "right": swapped_right,
         } if allow_flipped else None,
+        "swapped": {
+            "matched": swapped,
+            "left": swapped_left,
+            "right": swapped_right,
+        } if allow_flipped else None,
+        "complement": {
+            "matched": complement,
+            "left": direct_left,
+            "right": direct_right,
+        } if allow_complement else None,
+        "complement_swapped": {
+            "matched": complement_swapped,
+            "left": swapped_left,
+            "right": swapped_right,
+        } if allow_complement and allow_flipped else None,
     }
 
 
+_INTEGER_LITERAL_RE = re.compile(
+    r"^[+-]?(?:(?:0[xX][0-9A-Fa-f]+)|(?:[0-9]+))[uUlL]*$"
+)
+
+
+def _integer_literal(value: Any) -> int | None:
+    """Parse only unambiguous integer and character literals."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    text = ExpressionNormalizer._strip_outer_parens(text)
+    if _INTEGER_LITERAL_RE.fullmatch(text):
+        body = re.sub(r"[uUlL]+$", "", text)
+        try:
+            unsigned_body = body.lstrip("+-")
+            base = 16 if unsigned_body.lower().startswith("0x") else 10
+            return int(body, base)
+        except ValueError:
+            return None
+    if len(text) >= 3 and text.startswith("'") and text.endswith("'"):
+        try:
+            literal = ast.literal_eval(text)
+        except (SyntaxError, ValueError):
+            return None
+        if isinstance(literal, str) and len(literal) == 1:
+            return ord(literal)
+    return None
+
+
+def _integer_relation_equivalent(
+    gt_op: str,
+    gt_left: Any,
+    gt_right: Any,
+    agent_op: str,
+    agent_left: Any,
+    agent_right: Any,
+    normalizer: ExpressionNormalizer,
+) -> bool:
+    """Match conservative integer-boundary and literal-equivalent relations."""
+    if gt_op not in OPS or agent_op not in OPS:
+        return False
+
+    # Normalize constant-on-the-left comparisons into variable-on-the-left.
+    gt_left_value = _integer_literal(gt_left)
+    gt_right_value = _integer_literal(gt_right)
+    if gt_left_value is not None and gt_right_value is None and gt_op in FLIPPED_OPS:
+        gt_op, gt_left, gt_right = FLIPPED_OPS[gt_op], gt_right, gt_left
+        gt_left_value, gt_right_value = gt_right_value, gt_left_value
+    agent_left_value = _integer_literal(agent_left)
+    agent_right_value = _integer_literal(agent_right)
+    if agent_left_value is not None and agent_right_value is None and agent_op in FLIPPED_OPS:
+        agent_op, agent_left, agent_right = FLIPPED_OPS[agent_op], agent_right, agent_left
+        agent_left_value, agent_right_value = agent_right_value, agent_left_value
+
+    # Preserve complete expression semantics for the non-constant operand.
+    if not _is_hard_match(normalizer.compare(gt_left, agent_left)):
+        return False
+    if gt_right_value is None or agent_right_value is None:
+        return False
+
+    # Equivalent literal encodings, e.g. x == 0 and x == '\\0'.
+    if gt_op == agent_op and gt_right_value == agent_right_value:
+        return True
+
+    # Integer boundary equivalences.  These are valid only for integer
+    # thresholds and do not attempt general algebraic or overflow reasoning.
+    delta = {
+        ("gt", "ge"): 1,
+        ("ge", "gt"): -1,
+        ("lt", "le"): -1,
+        ("le", "lt"): 1,
+    }.get((gt_op, agent_op))
+    return delta is not None and agent_right_value == gt_right_value + delta
+
+
 def _is_hard_match(row: dict[str, Any]) -> bool:
-    return bool(row.get("matched") and row.get("norm_tier") != "partial")
+    return bool(row.get("matched"))
 
 
-def _best_match(rows: list[dict[str, Any]], *, allow_partial: bool = False) -> dict[str, Any] | None:
+def _best_match(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
     matched = [
         row for row in rows
-        if row.get("matched") and (allow_partial or row.get("norm_tier") != "partial")
+        if row.get("matched")
     ]
     if not matched:
         return None
@@ -1440,11 +1900,11 @@ def _best_candidate(rows: list[dict[str, Any]], key: str) -> dict[str, Any] | No
     return None
 
 
-def _best_carrier_candidate(rows: list[dict[str, Any]], *, partial: bool = False) -> dict[str, Any] | None:
+def _best_carrier_candidate(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
     matched = [
         row for row in rows
         if isinstance(row.get("carrier_match"), dict)
-        and row["carrier_match"].get("partial_matched" if partial else "matched") is True
+        and row["carrier_match"].get("matched") is True
     ]
     if not matched:
         return None
@@ -1452,28 +1912,12 @@ def _best_carrier_candidate(rows: list[dict[str, Any]], *, partial: bool = False
 
     def rank(row: dict[str, Any]) -> int:
         details = row.get("carrier_match", {}).get("details") or []
-        if partial:
-            tiers = [
-                str(item.get("partial_norm_tier"))
-                for item in details
-                if item.get("partial_matched")
-            ]
-        else:
-            tiers = [str(item.get("norm_tier")) for item in details if item.get("matched")]
+        tiers = [str(item.get("norm_tier")) for item in details if item.get("matched")]
         if not tiers:
             return 99
         return min(priority.get(tier, 99) for tier in tiers)
 
     return min(matched, key=rank)
-
-
-def _is_identity_relation(relation: dict[str, Any], normalizer: ExpressionNormalizer) -> bool:
-    if str(relation.get("op") or "") not in IDENTITY_OPS:
-        return False
-    left = relation.get("left")
-    right = relation.get("right")
-    comparison = normalizer.compare(left, right)
-    return _is_hard_match(comparison)
 
 
 def _node_summary(node: dict[str, Any]) -> dict[str, Any]:
@@ -1499,7 +1943,15 @@ def _point_summary(point: dict[str, Any]) -> dict[str, Any]:
 
 
 def _norm_counts(items: list[dict[str, Any]]) -> dict[str, int]:
-    counts = {"exact": 0, "structural": 0, "alias": 0, "constant": 0, "partial": 0, "unresolved": 0}
+    counts = {
+        "exact": 0,
+        "structural": 0,
+        "alias": 0,
+        "wrapper_alias": 0,
+        "constant": 0,
+        "object": 0,
+        "unresolved": 0,
+    }
 
     def add_tier(value: Any) -> None:
         if isinstance(value, dict):

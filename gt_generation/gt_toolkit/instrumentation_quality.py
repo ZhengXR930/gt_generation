@@ -22,6 +22,10 @@ _LITERAL_FIELD_SUFFIXES = {
     "false_literal",
 }
 
+# Event metadata fields are labels used to identify the emitted checkpoint;
+# they are not runtime source values and therefore do not need a binding.
+_STRUCTURAL_EVENT_FIELDS = {"event", "event_copy"}
+
 _STATIC_LITERAL_VALUES = {
     "0",
     "1",
@@ -97,6 +101,8 @@ def required_runtime_fields(
                 operand_event, field = event, key
                 binding_key = f"{event}.{field}"
             if not field:
+                continue
+            if field in _STRUCTURAL_EVENT_FIELDS:
                 continue
             if _is_literal_field(binding_key, _binding_expr(binding_key, bindings)):
                 continue

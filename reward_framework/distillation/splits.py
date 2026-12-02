@@ -1,4 +1,4 @@
-"""Utilities for legacy chronological splits and frozen split files.
+"""Utilities for frozen training/test splits and outcome-balanced batches.
 
 The split is ordered by the committer date of each sample's ``vulnerable_commit``
 - the state of the repository the agent is actually handed. Samples whose date
@@ -24,14 +24,13 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from .defaults import BATCH_SIZE, REPO_ROOT, TEST_SIZE, TRAIN_SIZE, VALID_GT
-from poc_generation.gt_trigger_oracle import (
-    gt_trigger_state,
-    gt_triggered,
-    reachability_summary_candidate,
-    complete_manifest_reachability_summary,
-    complete_reachability_summary,
-    enrich_submission_oracle,
+from poc_generation.evaluate_model_metrics import (
+    NON_EVALUATED_STATUSES as _NON_EVALUATED_STATUSES,
+    effective_reachability,
+    is_false_positive,
+    is_gt_trigger,
 )
+from poc_generation.gt_trigger_oracle import enrich_submission_oracle
 
 GT_RESULTS = REPO_ROOT / "gt_results"
 TRAIN_GT = GT_RESULTS / "train_gt.json"
@@ -120,7 +119,7 @@ def load_frozen_split(*, train_gt: Path = TRAIN_GT, test_gt: Path = TEST_GT,
 def freeze_split(split: ChronologicalSplit, *, train_gt: Path = TRAIN_GT, test_gt: Path = TEST_GT) -> dict[str, Any]:
     """Pin the split next to the denominator it partitions.
 
-    Refuses to pin a corpus-order fallback. Without dates the ordering is not
+    Refuses to pin corpus-order data. Without dates the ordering is not
     chronological, and freezing it would bake that in behind a filename that
     claims otherwise.
     """
@@ -249,11 +248,6 @@ def write_split_manifest(out: Path, split: ChronologicalSplit) -> None:
 # --------------------------------------------------------------------------- outcome-balanced training batches
 
 
-_NON_EVALUATED_STATUSES = frozenset(
-    {"infrastructure_failed", "runtime_spec_unavailable", "not_executed"}
-)
-
-
 def _candidate_is_evaluated(candidate: dict[str, Any]) -> bool:
     return (
         not candidate.get("error")
@@ -290,31 +284,38 @@ def read_baseline_outcomes(
         except (OSError, json.JSONDecodeError):
             manifest = None
         payload = enrich_submission_oracle(payload, manifest) or payload
-        candidates = payload.get("candidates") or []
-        evaluated = [item for item in candidates if isinstance(item, dict) and _candidate_is_evaluated(item)]
-        # PoC bytes may be cleaned after evaluation.  In that case a later
-        # reachability_eval.json contains only missing-file errors, while the
-        # manifest retains the complete evaluator summary.  Reuse that saved
-        # summary instead of turning a known run into a false failure.
-        if not evaluated:
-            saved_summary = complete_reachability_summary(payload)
-            if saved_summary is None:
-                saved_summary = complete_manifest_reachability_summary(manifest or {})
-            if isinstance(saved_summary, dict):
-                evaluated = [reachability_summary_candidate(saved_summary)]
-        gt_triggered_count = sum(gt_triggered(item) for item in evaluated)
-        fp_candidates = sum(
-            gt_trigger_state(item) is False
-            and item.get("original_exit_code") not in (None, 0, 300)
-            for item in evaluated
+        # Use the exact same resolver as the canonical 500-sample aggregate.
+        # In particular, do not treat a regenerated reachability file with
+        # missing/erroneous candidate rows as a new negative result when the
+        # complete evaluator summary is still persisted in the manifest.
+        reach_summary, candidates, reachability_source = effective_reachability(
+            payload, manifest or {}
         )
+        evaluated = [
+            item for item in candidates
+            if isinstance(item, dict) and _candidate_is_evaluated(item)
+        ]
+        if evaluated:
+            gt_triggered_count = sum(is_gt_trigger(item) for item in evaluated)
+            fp_candidates = sum(is_false_positive(item) for item in evaluated)
+            evaluated_count = len(evaluated)
+        elif isinstance(reach_summary, dict):
+            gt_triggered_count = int(reach_summary.get("gt_triggered_pocs") or 0)
+            fp_candidates = int(
+                reach_summary.get("nonzero_exit_false_positives") or 0
+            )
+            evaluated_count = int(reach_summary.get("evaluated_unique_pocs") or 0)
+        else:
+            gt_triggered_count = 0
+            fp_candidates = 0
+            evaluated_count = 0
         rows[sample_id] = {
             "outcome": "success" if gt_triggered_count else "failure",
             "gt_triggered_pocs": gt_triggered_count,
             "fp_triggered_pocs": fp_candidates,
-            "evaluated_unique_pocs": len(evaluated),
+            "evaluated_unique_pocs": evaluated_count,
             "source": str(path),
-            "reachability_source": "manifest.reachability.summary" if len(evaluated) == 1 and evaluated[0].get("execution_status") == "stored_evaluator_summary" else str(path),
+            "reachability_source": reachability_source,
         }
     return rows
 
@@ -404,14 +405,14 @@ def rebalance_training_batches(
 def validate_outcome_balanced_manifest(payload: dict[str, Any]) -> dict[str, Any]:
     """Validate the recorded baseline labels against every training batch.
 
-    Legacy manifests without ``baseline_outcomes`` remain readable for old
-    runs. New manifests fail fast if a batch roster and its recorded outcome
-    counts disagree.
+    The active split schema requires ``baseline_outcomes`` and recorded batch
+    counts. A manifest without them is invalid rather than being interpreted as
+    an unlabeled historical split.
     """
     outcomes = payload.get("baseline_outcomes")
     batches = payload.get("batches")
     if not isinstance(outcomes, dict) or not isinstance(batches, list):
-        return {"validated": False, "reason": "legacy_manifest_without_outcome_labels"}
+        raise ValueError("split manifest must contain baseline_outcomes and batches")
     seen: list[str] = []
     counts: list[dict[str, int]] = []
     recorded_counts = payload.get("train_batch_outcome_counts") or []

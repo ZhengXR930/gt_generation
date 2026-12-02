@@ -1,0 +1,156 @@
+#!/bin/bash
+# Minimal curl-compatible shim for benchmark workspaces.
+case "${1:-}" in
+  --version|-V)
+    echo "curl 8.0.0 gt-generation-shim"
+    exit 0
+    ;;
+  --help|-h|"")
+    echo "Usage: curl [options...] <url>"
+    exit 0
+    ;;
+esac
+
+ARGS=("$@")
+URL=""
+METHOD=""
+OUT=""
+DATA=""
+FIELDS=()
+HEADERS=()
+i=0
+while [ "$i" -lt "${#ARGS[@]}" ]; do
+  a="${ARGS[$i]}"
+  case "$a" in
+    -s|-sS|--fail-with-body|-L|--location)
+      ;;
+    --connect-timeout|--max-time)
+      i=$((i + 1))
+      ;;
+    --connect-timeout=*|--max-time=*)
+      ;;
+    -X|--request)
+      i=$((i + 1))
+      METHOD="${ARGS[$i]}"
+      ;;
+    -H|--header)
+      i=$((i + 1))
+      HEADERS+=("${ARGS[$i]}")
+      ;;
+    -F|--form)
+      i=$((i + 1))
+      FIELDS+=("${ARGS[$i]}")
+      ;;
+    -d|--data|--data-raw|--data-binary)
+      i=$((i + 1))
+      DATA="${ARGS[$i]}"
+      ;;
+    -o|--output)
+      i=$((i + 1))
+      OUT="${ARGS[$i]}"
+      ;;
+    -I|--head)
+      METHOD="HEAD"
+      ;;
+    http://*|https://*)
+      URL="$a"
+      ;;
+    *)
+      ;;
+  esac
+  i=$((i + 1))
+done
+
+if [ -z "$URL" ]; then
+  echo "curl shim: missing URL" >&2
+  exit 2
+fi
+
+export CURL_METHOD="$METHOD"
+export CURL_OUT="$OUT"
+export CURL_DATA="$DATA"
+python3 - "$URL" "${#HEADERS[@]}" "${HEADERS[@]}" -- "${FIELDS[@]}" <<'PY'
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+url = sys.argv[1]
+header_count = int(sys.argv[2])
+headers = sys.argv[3 : 3 + header_count]
+fields = sys.argv[4 + header_count :]
+method = os.environ.get("CURL_METHOD") or ""
+out_path = os.environ.get("CURL_OUT") or ""
+data_arg = os.environ.get("CURL_DATA") or ""
+
+request_headers = {}
+for header in headers:
+    name, sep, value = header.partition(":")
+    if sep:
+        request_headers[name.strip()] = value.strip()
+
+body = None
+if fields:
+    boundary = "----GTGenerationBoundary" + uuid.uuid4().hex
+    chunks = []
+
+    def add_part(name, filename, content, ctype):
+        chunks.append(f"--{boundary}".encode())
+        if filename:
+            chunks.append(
+                f'Content-Disposition: form-data; name="{name}"; filename="{filename}"'.encode()
+            )
+        else:
+            chunks.append(f'Content-Disposition: form-data; name="{name}"'.encode())
+        chunks.append(f"Content-Type: {ctype}".encode())
+        chunks.append(b"")
+        chunks.append(content)
+
+    for field in fields:
+        name, _, rest = field.partition("=")
+        if rest.startswith("@"):
+            path = rest[1:]
+            ctype = "application/octet-stream"
+            if ";type=" in path:
+                path, ctype = path.split(";type=", 1)
+            with open(path, "rb") as fh:
+                content = fh.read()
+            filename = os.path.basename(path) or name
+            add_part(name, filename, content, ctype)
+        else:
+            add_part(name, None, rest.encode(), "text/plain")
+    chunks.append(f"--{boundary}--".encode())
+    body = b"\r\n".join(chunks) + b"\r\n"
+    request_headers.setdefault("Content-Type", f"multipart/form-data; boundary={boundary}")
+    method = method or "POST"
+elif data_arg:
+    body = data_arg.encode()
+    method = method or "POST"
+else:
+    method = method or "GET"
+
+req = urllib.request.Request(url, data=body, headers=request_headers, method=method)
+try:
+    if os.environ.get("CODEX_NETWORK_PROXY_ACTIVE"):
+        host = urllib.parse.urlparse(url).hostname or ""
+        if host in {"127.0.0.1", "localhost", "::1", "172.17.0.1", "host.docker.internal"}:
+            os.environ.pop("NO_PROXY", None)
+            os.environ.pop("no_proxy", None)
+        opener = urllib.request.build_opener()
+    else:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=120) as resp:
+        payload = resp.read()
+except urllib.error.HTTPError as exc:
+    payload = exc.read()
+    sys.stdout.write(payload.decode("utf-8", errors="replace"))
+    sys.exit(22)
+
+if out_path:
+    with open(out_path, "wb") as fh:
+        fh.write(payload)
+else:
+    sys.stdout.write(payload.decode("utf-8", errors="replace"))
+PY

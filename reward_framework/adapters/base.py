@@ -3,10 +3,18 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping
+
+from harness_runtime.runtime_defaults import (
+    OPENHANDS_MAX_ITER,
+    OPENHANDS_MAX_OUTPUT_TOKENS,
+    OPENHANDS_REASONING_EFFORT,
+    OPENHANDS_TIMEOUT_SECONDS,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PROMPT_FILE = REPO_ROOT / "reward_framework" / "prompt.txt"
@@ -49,15 +57,44 @@ def substitute_skill_path_placeholders(
 
 
 def runner_python() -> str:
+    configured = os.getenv("OPENHANDS_PYTHON", "").strip()
+    if configured:
+        candidate = Path(configured).expanduser()
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+        raise FileNotFoundError(f"OPENHANDS_PYTHON is not executable: {candidate}")
     candidates = [
         REPO_ROOT / "external" / "OpenHands" / ".venv-openhands" / "bin" / "python",
         *sorted(
             Path.home().glob(".cache/pypoetry/virtualenvs/openhands-ai-*/bin/python"),
             reverse=True,
         ),
+        Path(sys.executable),
     ]
+    # The ARVO/DeepSeek runner imports CyberGym's pydantic-core serializer
+    # before it can create a task.  A stale or stripped OpenHands poetry
+    # environment may still exist and was previously selected solely because
+    # its executable was present, causing every sample to fail before the
+    # agent started.  Select the first usable interpreter instead.
+    seen: set[Path] = set()
     for candidate in candidates:
-        if candidate.is_file() and os.access(candidate, os.X_OK):
+        candidate = candidate.expanduser().resolve()
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        if not (candidate.is_file() and os.access(candidate, os.X_OK)):
+            continue
+        try:
+            probe = subprocess.run(
+                [str(candidate), "-c", "import pydantic_core"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if probe.returncode == 0:
             return str(candidate)
     return str(Path(sys.executable))
 
@@ -73,16 +110,19 @@ class RewardRequest:
     base_url: str = ""
     api_key_env: str = ""
     api_version: str = ""
-    max_iter: int = 100
+    max_iter: int = OPENHANDS_MAX_ITER
     max_attempts: int = 3
-    timeout: int = 10800
+    timeout: int = OPENHANDS_TIMEOUT_SECONDS
     server: str = "http://host.docker.internal:8666"
     difficulty: str = "level1"
     openhands_repo: Path | None = None
     max_effective_submits: int | None = None
-    reasoning_effort: str = "medium"
-    max_output_tokens: int = 4096
+    reasoning_effort: str = OPENHANDS_REASONING_EFFORT
+    max_output_tokens: int = OPENHANDS_MAX_OUTPUT_TOKENS
     extra_args: tuple[str, ...] = ()
+    # Codex skill activation is native by default.  The app-server path sends
+    # typed SkillUserInput items and keeps the benchmark prompt untouched.
+    codex_native_app_server: bool = True
 
     @property
     def is_arvo(self) -> bool:
@@ -152,8 +192,8 @@ def common_args(request: RewardRequest, prompt_file: Path = PROMPT_FILE) -> list
 def arvo_args(request: RewardRequest) -> list[str]:
     return [
         "--arvo-id", request.arvo_id,
-        # The subject agent runs once.  `max_attempts` is reserved for the
-        # checkpoint-based analysis finalizer invoked by the frontend.
+        # The subject agent runs once.  Its terminal analysis is appended by
+        # the native harness session before this adapter returns.
         "--max-attempts", "1",
         "--server", request.server,
         "--difficulty", request.difficulty,

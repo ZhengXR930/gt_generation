@@ -22,6 +22,14 @@ ROLES_DIR = REPO_ROOT / "roles"
 
 # Role file stem -> (skill name, one-line description trigger).
 SKILLS = {
+    "01_environment_architect": (
+        "gt-stage-01-environment-architect",
+        "Prepare and smoke-test the per-sample Docker and language-backend contract before GT generation.",
+    ),
+    "01_environment_repair": (
+        "gt-stage-01-environment-repair",
+        "Repair a blocked per-sample Docker or language-backend contract without changing the PoC or vulnerability semantics.",
+    ),
     "01_reproducer": (
         "gt-stage-01-reproducer",
         "Reproduce one prepared memory-safety sample in an isolated CLI session and preserve its sanitizer evidence.",
@@ -30,13 +38,9 @@ SKILLS = {
         "gt-stage-02-fine-trace",
         "Author or repair a source-grounded fine-grained vulnerability trace in an isolated CLI session.",
     ),
-    "03_trace_review": (
-        "gt-stage-03-trace-review",
-        "Review a fine-grained vulnerability trace and emit actionable feedback without editing it.",
-    ),
-    "04_assertion_validator": (
-        "gt-stage-04-assertion-validator",
-        "Compile source-derived invariants into frozen assertions and validate them on vulnerable and fixed executions.",
+    "03_assertion": (
+        "gt-stage-03-assertion",
+        "Generate language-specific assertions from a proposed vulnerability trace and verify them on vulnerable and fixed executions.",
     ),
 }
 

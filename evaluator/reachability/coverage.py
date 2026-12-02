@@ -14,7 +14,9 @@ def checkpoints_to_hits(
 ) -> list[dict[str, Any]]:
     """Convert sampled function/line coverage into reachability hit records.
 
-    Line checkpoints are intentionally exact: parser admission, source, root
+    Line checkpoints are intentionally exact: parser admission, traditional
+    source,
+    root
     line, and sink line should only count when the recorded source line was hit.
     Function checkpoints are weaker fallbacks and are matched only by function
     name.

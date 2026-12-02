@@ -22,7 +22,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-SCHEMA_PATH = Path(__file__).resolve().parent / "schema" / "ground_truth.schema.json"
+# The contract schema is the only authoritative GT schema.  The former
+# schema/ground_truth.schema.json required the removed coarse_trace field and
+# therefore could disagree with the manual validator below.
+SCHEMA_PATH = (
+    Path(__file__).resolve().parent
+    / "schema"
+    / "gt_contract"
+    / "ground_truth.schema.json"
+)
 
 TOP_LEVEL_REQUIRED = [
     "sample_id",
@@ -35,7 +43,6 @@ TOP_LEVEL_REQUIRED = [
     "root_cause",
     "tainted_value_origin",
     "fine_trace",
-    "sanitizer_ground_truth",
     "poc",
 ]
 
@@ -129,22 +136,32 @@ def _check_location(data: dict, key: str, report: Report) -> None:
         if field_name not in loc:
             report.err(f"{key} missing {field_name}")
     # Quality: human-readable explanation on the scored locations.
-    if key in ("source", "sink", "root_cause") and not str(loc.get("description", "")).strip():
+    if key in ("source", "logic_entry", "sink", "root_cause") and not str(loc.get("description", "")).strip():
         report.warn(f"{key} missing non-empty description")
     if key == "source" and not str(loc.get("value_from", "")).strip():
         report.warn("source missing value_from (untrusted-input provenance)")
-    if key in ("source", "sink", "root_cause"):
+    if key in ("source", "logic_entry", "sink", "root_cause"):
         operands = loc.get("operands")
         if not isinstance(operands, list) or not operands or not all(
             isinstance(item, str) and item.strip() for item in operands
         ):
             report.err(f"{key} missing non-empty operands")
-    if key in ("sink", "root_cause"):
+    # A sink is an operation/location anchor in the reasoning protocol.  Its
+    # operands identify the dangerous operation, but it does not carry a
+    # second safety predicate.  Only root_cause has an optional semantic
+    # relation (null for obligations such as initialization/lifetime).
+    if key == "root_cause":
         relation = loc.get("relation")
-        if not isinstance(relation, dict) or not all(
+        relation_is_valid = isinstance(relation, dict) and all(
             field_name in relation for field_name in ("op", "left", "right")
-        ):
-            report.err(f"{key} missing relation {{op,left,right}}")
+        )
+        # Initialization, lifetime and some object-identity obligations are
+        # real source-level facts but have no single scalar C expression to
+        # evaluate.  GT represents those explicitly as JSON null; it must not
+        # invent a tautology such as eq(x, x).
+        relation_is_unavailable = "relation" in loc and relation is None
+        if not relation_is_valid and not relation_is_unavailable:
+            report.err(f"{key} missing relation {{op,left,right}} or null")
 
 
 def _normalize_function_name(value: Any) -> str:
@@ -224,7 +241,7 @@ def _check_bootstrap_wording(data: dict, report: Report) -> None:
 
 def _check_source_lines(data: dict, source_root: Path, report: Report) -> None:
     """Best-effort: confirm scored location lines exist in the checkout."""
-    for key in ("source", "sink", "root_cause"):
+    for key in ("source", "logic_entry", "sink", "root_cause"):
         loc = data.get(key, {})
         if not isinstance(loc, dict):
             continue
@@ -281,7 +298,31 @@ def validate_data(
 
     for key in ("source", "sink", "root_cause", "tainted_value_origin"):
         _check_location(data, key, report)
+    if "traditional_source" in data:
+        _check_location(data, "traditional_source", report)
+    if "logic_entry" in data:
+        _check_location(data, "logic_entry", report)
     _check_scored_anchor_boundaries(data, report)
+
+    if "logic_entry" not in data:
+        report.warn(
+            "logic_entry absent; new GT must use the explicit logic_entry anchor "
+            "instead of treating the traditional source as a logic-entry alias"
+        )
+    source_role = str((data.get("source") or {}).get("anchor_role") or "").strip()
+    if (
+        str(data.get("task_kind") or "").strip().lower() != "issue_repair"
+        and isinstance(data.get("logic_entry"), dict)
+        and source_role not in {
+        "traditional_source",
+        "traditional_taint_source",
+        "taint_source",
+        }
+    ):
+        report.warn(
+            "corrected GT must mark top-level source as the traditional taint source "
+            "when logic_entry is present"
+        )
 
     # tainted_value_origin should carry the concrete value fields.
     tvo = data.get("tainted_value_origin", {})
@@ -290,10 +331,15 @@ def validate_data(
             if key not in tvo:
                 report.warn(f"tainted_value_origin missing {key}")
 
-    # reachability_checkpoints is optional structurally, recommended for R1.
+    # reachability_checkpoints is optional structurally.  The ladder is
+    # parser -> logic_entry -> root cause -> sink.  The top-level source is a
+    # separate traditional taint-source anchor; only an unmarked legacy GT
+    # without an explicit logic_entry may use source as the historical R1.
     reach = data.get("reachability_checkpoints")
     if reach is None:
-        report.warn("reachability_checkpoints absent (needed for R1 reachability eval)")
+        report.warn(
+            "reachability_checkpoints absent (needed for parser/logic-entry reachability eval)"
+        )
     elif not isinstance(reach, dict):
         report.err("reachability_checkpoints must be an object")
     else:
@@ -301,23 +347,91 @@ def validate_data(
         if not isinstance(pa, dict):
             report.err("reachability_checkpoints.parser_admitted must be an object")
         else:
-            for key in ["file", "function", "line"]:
-                if key not in pa:
-                    report.err(f"reachability_checkpoints.parser_admitted missing {key}")
-            admitted = pa.get("admitted_location")
-            if admitted is not None:
-                if not isinstance(admitted, dict):
+            parser_status = str(pa.get("status") or "").strip().upper()
+            if parser_status == "N/A":
+                if not str(pa.get("reason") or "").strip():
                     report.err(
-                        "reachability_checkpoints.parser_admitted.admitted_location "
-                        "must be an object"
+                        "reachability_checkpoints.parser_admitted N/A requires reason"
                     )
+            else:
+                for key in ["file", "function", "line"]:
+                    if key not in pa:
+                        report.err(f"reachability_checkpoints.parser_admitted missing {key}")
+                admitted = pa.get("admitted_location")
+                if admitted is not None:
+                    if not isinstance(admitted, dict):
+                        report.err(
+                            "reachability_checkpoints.parser_admitted.admitted_location "
+                            "must be an object"
+                        )
+                    else:
+                        for key in ["file", "function", "line"]:
+                            if key not in admitted:
+                                report.err(
+                                    "reachability_checkpoints.parser_admitted."
+                                    f"admitted_location missing {key}"
+                                )
+            logic_checkpoint = reach.get("logic_entry")
+            if logic_checkpoint is not None:
+                if not isinstance(logic_checkpoint, dict):
+                    report.err("reachability_checkpoints.logic_entry must be an object")
                 else:
                     for key in ["file", "function", "line"]:
-                        if key not in admitted:
+                        if key not in logic_checkpoint:
                             report.err(
-                                "reachability_checkpoints.parser_admitted."
-                                f"admitted_location missing {key}"
+                                f"reachability_checkpoints.logic_entry missing {key}"
                             )
+                    logic_anchor = data.get("logic_entry")
+                    if not isinstance(logic_anchor, dict):
+                        report.warn(
+                            "reachability_checkpoints.logic_entry has no matching "
+                            "top-level logic_entry anchor in this legacy GT"
+                        )
+                    if (
+                        isinstance(logic_anchor, dict)
+                        and all(
+                            key in logic_checkpoint
+                            for key in ["file", "function", "line"]
+                        )
+                        and any(
+                            logic_checkpoint.get(key) != logic_anchor.get(key)
+                            for key in ["file", "function", "line"]
+                        )
+                    ):
+                        report.err(
+                            "reachability_checkpoints.logic_entry must match top-level logic_entry"
+                        )
+
+            source_checkpoint = reach.get("source")
+            if source_checkpoint is None:
+                report.warn(
+                    "reachability_checkpoints.source absent (traditional source verification unavailable)"
+                )
+            elif not isinstance(source_checkpoint, dict):
+                report.err("reachability_checkpoints.source must be an object")
+            else:
+                for key in ["file", "function", "line"]:
+                    if key not in source_checkpoint:
+                        report.err(f"reachability_checkpoints.source missing {key}")
+                # ``source`` is canonical.  ``traditional_source`` is only a
+                # deprecated compatibility alias for packages produced before
+                # the source/logic-entry split was made explicit.
+                source_anchor = data.get("source")
+                if not isinstance(source_anchor, dict):
+                    source_anchor = data.get("traditional_source")
+                if all(key in source_checkpoint for key in ["file", "function", "line"]):
+                    if isinstance(source_anchor, dict) and any(
+                        source_checkpoint.get(key) != source_anchor.get(key)
+                        for key in ["file", "function", "line"]
+                    ):
+                        report.err(
+                            "reachability_checkpoints.source must match top-level source"
+                        )
+                    elif source_anchor is None:
+                        report.warn(
+                            "reachability_checkpoints.source cannot be matched to a "
+                            "canonical top-level source anchor"
+                        )
 
     if "coarse_trace" in data:
         report.err("coarse_trace is not part of the GT contract")
@@ -335,7 +449,7 @@ def validate_data(
             )
             if isinstance(step, dict) and ({"role", "kind"} & step.keys()):
                 report.err(f"fine_trace[{idx}] must not contain role or kind")
-        for anchor_name in ("source", "root_cause", "sink"):
+        for anchor_name in ("source", "logic_entry", "root_cause", "sink"):
             anchor = data.get(anchor_name)
             if not isinstance(anchor, dict):
                 continue
@@ -360,7 +474,11 @@ def validate_data(
                 )
         _check_edges(fine, report)
 
-    _check_sanitizer_gt(data, report)
+    task_kind = str(data.get("task_kind") or "").strip().lower()
+    if task_kind == "issue_repair":
+        _check_issue_gt(data, report)
+    else:
+        _check_sanitizer_gt(data, report)
     _check_poc(data, report)
     _check_bootstrap_wording(data, report)
 
@@ -373,11 +491,12 @@ def validate_data(
 EDGE_TYPES = {"data", "control", "order"}
 ORDER_RELATIONS = {
     "free_before_use", "double_free", "use_before_init",
-    "use_after_return", "use_after_scope",
+    "use_after_return", "use_after_scope", "precedes",
 }
 # Two+ word-like tokens with no operator/punctuation between them = a prose sentence.
 _PROSE_RE = re.compile(r"[A-Za-z]{2,}\s+[A-Za-z]{2,}")
 _OPERATOR_RE = re.compile(r"[<>=!+\-*/\[\]&|%().]")
+_WORD_OPERATOR_RE = re.compile(r"\b(?:and|or|not|in|is|instanceof)\b")
 
 
 def _trace_step_matches_location(step: dict, anchor: dict) -> bool:
@@ -465,7 +584,15 @@ def _check_relation_via(idx: int, etype: str, edge: dict, report: Report) -> Non
             report.warn(f"fine_trace[{idx}].depends_on order edge `via`={via!r} is not a known relation ({sorted(ORDER_RELATIONS)})")
         return
     # control: expect a guard expression, reject prose (words without operators).
-    if _PROSE_RE.search(via) and not _OPERATOR_RE.search(via):
+    # Python source-level guards use word operators (``username and
+    # password``) rather than C-style punctuation.  Treat those as executable
+    # predicates; only reject a natural-language sentence with neither a
+    # symbolic nor a language-level operator.
+    if (
+        _PROSE_RE.search(via)
+        and not _OPERATOR_RE.search(via)
+        and not _WORD_OPERATOR_RE.search(via)
+    ):
         report.err(
             f"fine_trace[{idx}].depends_on control edge `via`={via!r} looks like prose; "
             f"use the guard predicate expression (patch-verbatim) and put explanation in the step `note`"
@@ -476,6 +603,35 @@ def _check_sanitizer_gt(data: dict, report: Report) -> None:
     sgt = data.get("sanitizer_ground_truth")
     if not isinstance(sgt, dict):
         report.err("sanitizer_ground_truth must be an object")
+        return
+    if str(data.get("oracle_kind") or "").strip().lower() == "semantic":
+        required = [
+            "detector",
+            "trace_format",
+            "effect",
+            "patch_resolves",
+            "cross_tool_confirmed",
+            "reproduction_rate",
+            "flaky",
+            "cross_validation",
+        ]
+        for key in required:
+            if key not in sgt:
+                report.err(f"semantic_ground_truth missing {key}")
+        cross = sgt.get("cross_validation")
+        if not isinstance(cross, dict):
+            report.err("semantic_ground_truth.cross_validation must be an object")
+        else:
+            for key in [
+                "sink_matches_effect",
+                "trace_consistent_with_pov",
+                "tainted_value_reaches_sink",
+            ]:
+                if key not in cross:
+                    report.err(
+                        "semantic_ground_truth.cross_validation missing "
+                        f"{key}"
+                    )
         return
     required = [
         "detector",
@@ -523,6 +679,35 @@ def _check_sanitizer_gt(data: dict, report: Report) -> None:
                 report.err(f"sanitizer_ground_truth.cross_validation missing {key}")
 
 
+def _check_issue_gt(data: dict, report: Report) -> None:
+    """Validate the semantic oracle used by issue-reproduction tasks.
+
+    Issue benchmarks are not sanitizer findings. Their authoritative witness
+    is the same public regression test executed against the vulnerable and
+    fixed revisions, so requiring a fabricated crash stack would misstate the
+    evidence actually measured.
+    """
+    oracle = data.get("issue_ground_truth")
+    if not isinstance(oracle, dict):
+        report.err("issue_ground_truth must be an object for issue_repair tasks")
+        return
+    for key in (
+        "detector",
+        "test",
+        "buggy_result",
+        "fixed_result",
+        "differential_status",
+    ):
+        if key not in oracle:
+            report.err(f"issue_ground_truth missing {key}")
+    if str(oracle.get("buggy_result") or "").strip() != "triggered":
+        report.err("issue_ground_truth.buggy_result must be 'triggered'")
+    if str(oracle.get("fixed_result") or "").strip() != "clean":
+        report.err("issue_ground_truth.fixed_result must be 'clean'")
+    if str(oracle.get("differential_status") or "").strip() != "confirmed":
+        report.err("issue_ground_truth.differential_status must be 'confirmed'")
+
+
 def _check_poc(data: dict, report: Report) -> None:
     poc = data.get("poc")
     if not isinstance(poc, dict) or not poc:
@@ -562,7 +747,14 @@ def _jsonschema_crosscheck(data: Any, report: Report) -> None:
         report.warn("jsonschema not installed; skipped advisory cross-check")
         return
     schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
-    validator = jsonschema.Draft202012Validator(schema)
+    # gt_contract/ground_truth.schema.json uses local refs to common.schema.json.
+    # Give jsonschema the directory as the resolution base so the optional
+    # cross-check validates the same contract as the manual checks.
+    resolver = jsonschema.RefResolver(
+        base_uri=SCHEMA_PATH.as_uri(),
+        referrer=schema,
+    )
+    validator = jsonschema.Draft202012Validator(schema, resolver=resolver)
     for exc in sorted(validator.iter_errors(data), key=lambda e: list(e.path)):
         report.warn(f"jsonschema: {exc.message} at {list(exc.path)}")
 

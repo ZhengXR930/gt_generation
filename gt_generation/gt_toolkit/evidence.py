@@ -21,12 +21,11 @@ COMMITMENT_FILES = (
     "verified_invariants.json",
     "assertion_results.json",
     "perturbation_results.json",
-    "field_bindings.json",
     "event_locations.json",
-    "reachability_report.json",
 )
 
 OPTIONAL_COMMITMENT_FILES = (
+    "field_bindings.json",
     "assertion_reward_spec.json",
     "context_gt.json",
     "runtime_build.json",

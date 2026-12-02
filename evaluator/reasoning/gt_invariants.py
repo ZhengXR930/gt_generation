@@ -7,7 +7,8 @@ upstream dependency.
 Consumes the Stage-04 artifacts under gt_results/<sample_id>/:
   verified_assertions.json  -- assertions {id, kind, check:[op,left,right], at, from, invariants}
   verified_invariants.json  -- {edges:[{invariant_id, relation, from_line, to_line}], root_cause_criterion, nodes}
-  field_bindings.json       -- {bindings: {"event.field": "<real source expression>"}}
+  verified_invariants.json  -- canonical source operands and runtime aliases
+  field_bindings.json       -- optional derived compatibility projection
   event_locations.json      -- {locations: {"event_id": {function, file, line}}}
 """
 from __future__ import annotations
@@ -16,7 +17,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from evaluator.field_bindings import binding_expr
+from evaluator.field_bindings import binding_expr, effective_bindings
 
 # `$event.field` suffixes that resolve to a compile-time literal rather than a
 # runtime-captured value (mirrors the GT toolkit's own literal set).
@@ -33,11 +34,11 @@ def load(gt_dir: Path, name: str) -> dict[str, Any]:
 
 
 def load_field_bindings(gt_dir: Path) -> dict[str, Any]:
+    invariant_path = gt_dir / "verified_invariants.json"
+    invariants = load(gt_dir, "verified_invariants.json") if invariant_path.is_file() else {}
     path = gt_dir / "field_bindings.json"
-    if not path.exists():
-        return {}
-    data = json.loads(path.read_text(encoding="utf-8"))
-    return data.get("bindings", {}) if isinstance(data, dict) else {}
+    data = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    return effective_bindings(invariants, data).get("bindings", {})
 
 
 def load_event_locations(gt_dir: Path) -> dict[str, dict[str, Any]]:

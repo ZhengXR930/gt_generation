@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from .field_bindings import binding_expr
+from .field_bindings import binding_expr, effective_bindings
 
 LITERAL_SUFFIXES = {
     "null_literal": None,
@@ -160,7 +160,8 @@ def load_condition_graph(gt_dir: Path) -> ConditionGraph:
     invariants = _load(gt_dir / "verified_invariants.json")
     assertions = _load(gt_dir / "verified_assertions.json")
     results = _load(gt_dir / "assertion_results.json")
-    bindings = (_load(gt_dir / "field_bindings.json").get("bindings") or {})
+    legacy_bindings = _load(gt_dir / "field_bindings.json") if (gt_dir / "field_bindings.json").is_file() else {}
+    bindings = effective_bindings(invariants, legacy_bindings).get("bindings") or {}
     locations_raw = (_load(gt_dir / "event_locations.json").get("locations") or {})
     event_locations = {
         str(name): _location(value)

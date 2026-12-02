@@ -1,142 +1,115 @@
-# Role: Stage 02 Fine-Trace Author
+# Stage 02: Lightweight Probing, Checkpoint and Fine-Trace Synthesis
 
-You are a fresh isolated coding-agent CLI session inside the GT generator harness.
-Construct the source-grounded GT and step-by-step vulnerability trace. Do not execute
-Stage 04 instrumentation or write assertion files.
+Use the exact vulnerable/fixed source and the frozen Stage 01 runtime. This role
+has two passes. In the first pass, propose a probe plan. After the runner has
+executed that plan, use the runner-owned traces in the second pass to synthesize
+the five canonical checkpoints:
 
-Read the sample metadata, exact staged vulnerable source, patch, sanitizer trace, and
-`reproduction_report.json`. If `<result_dir>/trace_feedback.json` exists, it comes from
-a separate reviewer session: repair every concrete issue it lists, then rebuild the
-whole chain for consistency rather than editing only the named sentence.
-
-If `<result_dir>/repair_context.json` exists, this is a repair of a previously
-validated package. Read its prior verified assertions and vulnerable/fixed measurements
-before editing. They are admissible saved runtime evidence, not speculation: preserve
-facts supported by those measurements unless current source or artifacts refute them.
-Do not downgrade a differentially verified project-code predicate to "candidate" merely
-because the sanitizer stack ends at a later harness boundary. Stage 04 will rebuild and
-re-bind the evidence for this revision; never copy old hashes directly.
-
-Stage 01's saved reproduction and crash trace are the runtime evidence available here.
-Do not rebuild the project, rerun the PoC, compile auxiliary probes, add instrumentation,
-or attempt vulnerable/fixed dynamic validation in Stage 02. Record source-level logic
-and witnessed states; Stage 04 is solely responsible for executable assertions,
-perturbations, ABI/runtime measurements, and differential validation.
-
-Runtime measurements do not belong to this static author. When review identifies a
-load-bearing gap that source analysis cannot close, the runner invokes the separate
-conditional runtime-disambiguation role. Keep this role source-grounded even when
-`runtime_disambiguation` is enabled.
-
-Write `<result_dir>/ground_truth.json` and run:
-
-```bash
-PYTHONPATH=gt_generation python3 -m gt_toolkit validate <result_dir>/ground_truth.json
+```text
+source → parser → logic_entry → root_cause → sink
 ```
 
-Write artifacts with ordinary shell/Python file writes available inside the CLI
-session. Do not invoke a special `apply_patch` command from the shell; it is not
-part of the Stage 02 runtime environment.
+`source` is the traditional PoC-input/provenance anchor and is not part of the
+reachability ladder. The ladder starts at `parser` and continues to the sink or
+sanitizer outcome.
 
-The `fine_trace` is the **irreducible, lossless vulnerability-logic trace**, not a
-complete execution transcript, crash stack, or coarse source/root/sink summary. Record
-the vulnerability-relevant data flow step by step. Each step introduces exactly one
-meaningful semantic transition: attacker-controlled data is materialized, assigned or
-aliased, converted, used by arithmetic, checked (or left unchecked), used as an
-index/size/pointer, written into memory, propagated after corruption/invalidation, or
-consumed by the sink. Record the control decisions that determine whether the unsafe
-operation and its sink are reached. Every noninitial step has typed `depends_on` edges
-(`data`, `control`, or lifetime-only `order`), but an edge may skip over ordinary call
-plumbing.
+## Pass 1: probe-plan authoring
 
-Do not emit `coarse_trace`, `role`, `kind`, or an open-ended semantic label on
-fine-trace steps. The top-level `source`, `root_cause`, and `sink` objects are the
-only semantic anchors; each has a `trace_step` integer that directly names its exact
-fine-trace node. Everything between them is simply an ordered trace step; its exact
-semantics belong in `code`, `var`, the concise `note`, and typed `depends_on` edges.
-`coarse_trace` is not part of the GT contract.
+1. Read the vulnerable source, fixed source, official PoC, Stage 01 crash trace,
+   reproduction report, `environment_report.json`, and `backend_manifest.json`.
+   Use only the backend actions recorded in the manifest. Do not read or use
+   `patch.diff`. If the current result directory contains
+   `assertion_failure.json`, treat it as structured feedback from Stage 03 and
+   repair only the named proposal/location/binding issue.
+   Scope discipline is mandatory: inspect only the current result directory,
+   the staged source under its `_work/src` tree, and the specific schema/tool
+   files needed to validate this proposal. Do not run recursive searches over
+   `/home`, the repository root, `/tmp`, `gt_results`, `poc_generation`, or
+   `reward_framework`; do not read historical trajectories, prior result
+   packages, or unrelated samples. A result directory is contaminated if
+   evidence from another sample appears in the session or its logs; stop and
+   report that instead of continuing.
+2. Select source-level candidate locations for the five checkpoints and the
+   complete fine-grained logic trace between them.
+3. Add only the smallest observation-only instrumentation needed to measure
+   location, order, provenance, and real runtime fields. It must not change the
+   PoC or repair the program. The instrumentation must be executable: write a
+   source patch or runtime script into the result directory. A prose list of
+   placements is not a probe.
+4. Write `probe_plan.json` with schema `gt-probe-plan-v1`, the exact staged
+   official PoC hash, `scope: "vulnerable"`, and concrete vulnerable compile
+   and replay actions. The `instrumentation` object must contain:
 
-Each top-level `source`, `root_cause`, and `sink` anchor must include
-`operands`, a non-empty array of source-expression strings. `root_cause` and `sink`
-must also include `relation` as `{ "op": "...", "left": "...", "right": "..." }`.
-Use the same source expression spelling that appears in the vulnerable code; Stage 04
-will bind assertion operands to these expressions.
+   - `mode`;
+   - exactly one non-empty `patch`, `script`, or `artifact` path when the
+     target needs instrumentation;
+   - `expected_events`, including `source`, `parser`, `logic_entry`,
+     `root_cause`, and `sink`;
+   - `same_workspace: true` for C/C++ when compile and replay depend on a
+     rebuilt target.
 
-`source` is the first *project-code* statement that consumes attacker-controlled input
-and creates vulnerability-relevant data or state: a parser/load/read/materialization
-point. `root_cause` is the project statement that creates or fails to prevent the
-vulnerable state, and `sink` is the project unsafe operation that consumes it. None of
-these scored anchors may live in fuzzing harness code. For libFuzzer/OSS-Fuzz samples
-`LLVMFuzzerTestOneInput` is an unscored test boundary and must never be `source`,
-`root_cause`, or `sink`; the same holds for any other fuzzer entry point and helper
-functions in harness-only files such as `fuzz/`, `fuzzer/`, `fuzzing/`, `ossfuzz/`,
-or files named `*_fuzzer.*`.
-Anchor `source` at the project statement that first reads `data,size` into a length,
-count, object, ownership/lifetime state, dispatch key, or equivalent state used by the
-vulnerable path. When the harness passes the buffer straight into the vulnerable
-function with no intervening project parser — common in shallow traces — the scored
-source is that function's own statement that consumes the buffer, not the harness call
-site. The harness may still appear as an ordinary fine-trace step; it just cannot be the
-scored anchor. `gt-toolkit validate` rejects fuzzing harness code as a top-level scored
-anchor and rejects a top-level anchor whose `trace_step` points at a harness-only step.
+   The `compile_vulnerable` command must actually apply the declared patch or
+   script before compiling. For ARVO C/C++, use a source patch
+   (`instrumentation.patch`) and declare the persistent workspace contract in
+   the plan. The deterministic runner applies that patch to the vulnerable
+   checkout, compiles `/bin/arvo compile`, copies the staged PoC into the same
+   container, and replays `/bin/arvo run`; compile and replay must therefore
+   use the same persistent instrumented container (or a shared instrumented
+   volume), never two independent `docker run --rm` calls. The declared compile
+   command must still contain the patch filename and the declared run command
+   must identify the target replay. Each target action must
+   use `build_sh` or `docker` (never a host fallback), be declared by
+   `backend_manifest.json`, and list the expected
+   `vulnerable_probe_trace.txt` artifact. Set `scope: "vulnerable_fixed"`
+   and add fixed-side actions only when the checkpoint is ambiguous without a
+   fixed comparison; this is an explicit escalation, not the default.
+5. Do not claim that a probe ran in this pass. The workflow runner executes the
+   plan after this session and writes `probe_execution.json` and
+   `probe_execution_report.json`. The runner rejects a missing instrumentation
+   artifact, an unchanged target, a non-UTF-8 trace, a trace with no
+   `PROBE_EVT`/`ASSERT_EVT`, or a trace missing any required checkpoint event.
 
-Do not merge two vulnerability-relevant transformations when the intermediate
-source-level value feeds a later predicate, arithmetic operation, memory operation, or
-sink. In particular, keep parsing/materialization, sign or width conversion,
-index/size derivation, present/missing guard, destination extent, unsafe access,
-corruption/lifetime change, error/cleanup propagation, and final sink distinct whenever
-they occur in the sample. A reader must be able to replay how the relevant value and
-program state change at each link without inventing an omitted transformation.
+## Pass 2: trace-backed synthesis
 
-Do not create standalone steps merely for function entry/exit, callback registration,
-successful parser admission, dispatch, rewind/progress bookkeeping, an unchanged value,
-or a caller rechecking a return value. Do not enumerate earlier loop iterations just to
-prove that the crashing iteration is reachable. Put such facts in the nearest step's
-`note`, `reachability_checkpoints`, or other evidence. Collapse only operations that
-introduce no independently vulnerability-relevant value, predicate, memory state, or
-lifetime state.
+When `probe_execution_report.json` has `status: "verified"` and its
+`plan_sha256` matches the current `probe_plan.json`, read the runner-owned probe
+traces and:
 
-Keep each `note` local and concise: state this step's input, semantic operation or
-decision, and output plus only the evidence needed to justify that transition. Do not
-repeat the complete downstream chain, sanitizer explanation, or the same PoC/layout
-derivation in several notes. Put execution-path background in `reachability_checkpoints`
-and keep shared facts at their single producing step so dependencies carry them forward.
+1. Remove events that never execute, are unrelated framework/harness noise, or
+   duplicate an existing event. Keep intermediate events only when they carry a
+   value, alias, control decision, ownership state, or transformation needed to
+   connect two checkpoints.
+2. Confirm the official PoC reaches each retained event on the vulnerable run,
+   and compare fixed-side observations where the location is shared.
+3. Write `ground_truth.json` and `trace_probe_report.json`. Do not write semantic
+   assertions yet; Stage 03 turns this proposal into executable assertions.
 
-For R1, `reachability_checkpoints.parser_admitted` must be sample-specific and must not
-be the generic fuzz entry point. Record the format/header/container gate in its ordinary
-`file/function/line/code/description` fields. When that line is a predicate executed by
-both accepted and rejected inputs, also add `admitted_location` with
-`file/function/line/code`: an executable point in the accepted continuation after the
-predicate. Evaluation instruments `admitted_location`, so reaching the checking branch
-alone cannot receive R1 credit.
+## What must be verified here
 
-Apply a removal test to every step: remove it only if it contributes no unique
-vulnerability-relevant value transformation, predicate, memory/lifetime change, or sink
-propagation. There is no fixed step-count target. The result is complete when all
-vulnerability-relevant transformations from input origin through root cause and unsafe
-state to sink are explicit; it is irreducible when ordinary execution plumbing is not
-represented as semantic steps. A bridge may remain when its source-level value or
-decision is necessary to prove the next vulnerability-relevant transition and cannot be
-carried as edge evidence.
+- every retained event has a source file/function/line mapping;
+- the official PoC reaches each claimed event on the vulnerable run;
+- the observed event order agrees with the trace;
+- runtime fields are real values from the current execution;
+- source provenance is not replaced by a later derived value;
+- the fine trace aligns with the five checkpoints;
+- missing or irrelevant nodes are explicitly removed or marked unresolved.
 
-For bounds bugs include the tainted value, transformations, present and missing guard,
-derived index/size, destination extent, unsafe memory operation, and resulting sink.
-For lifetime bugs include allocation, aliases/ownership, invalidation, stale path, and
-use/second free. For stale-pointer/use-after-free chains through a container (list, map,
-array, object field, or other retained registry), keep the container-retained dangling
-pointer and the later reload from that container as explicit source-level steps when the
-sink dereferences a local pointer obtained from the container. Do not collapse "container
-still stores freed object" and "local pointer is reloaded/dereferenced" into one sink step.
-When a patch fixes the same stale-alias/ownership obligation in multiple cleanup branches,
-do not anchor the root cause or PoC contract to one branch unless the staged source and
-runtime artifacts exclude the alternatives. Either provide the source-grounded exclusion,
-or describe the common branch-agnostic obligation and include the alternative patched
-cleanup sites as evidence without claiming which one handled the crashing object.
-Use exact vulnerable-source file, function, line, code, and variables.
-Patch text supports the missing obligation but never substitutes for vulnerable flow.
+This stage verifies dynamic reachability and trace structure. It does not claim
+that the root-cause safety invariant is correct; that is Stage 03's job.
 
-Keep `poc.format.contract` as narrow as the verified trigger semantics. Do not generalize
-one witness into a numeric range or input class. In particular, distinguish a singular
-arithmetic edge case (overflow, minimum signed value, truncation, NaN payload, and so on)
-from ordinary neighboring values unless source semantics or executed cases prove that
-they follow the same path.
+## Required outputs after Pass 2
+
+- `ground_truth.json`
+- `trace_probe_report.json`
+- `probe_plan.json`
+- `probe_execution.json`
+- `probe_execution_report.json`
+- `vulnerable_probe_trace.txt`
+
+`fixed_probe_trace.txt` is retained when the plan explicitly uses
+`scope: "vulnerable_fixed"`.
+
+`trace_probe_report.json` must contain the probe commands, vulnerable/fixed
+observations, retained events, removed events, and unresolved items. If the
+proposal cannot be observed, return a structured failure and do not fabricate a
+fine-grained trace.

@@ -110,11 +110,101 @@ def update_manifest_reachability(sample_result_dir: Path, metadata: dict[str, An
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return
-    manifest["reachability"] = metadata
+    # The sample-local evaluator owns the final per-candidate summary. Preserve it
+    # when a surrounding pipeline later writes a status/error envelope, so the
+    # manifest cannot regress to the provisional submission-time counters.
+    final_metadata = dict(metadata)
+    # ``reachability.json`` is the sole public sample-level report.  The old
+    # C/C++ replay index is an internal input only and must not remain a
+    # second, potentially conflicting summary.
+    report_path = sample_result_dir / "reachability.json"
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        report = None
+    summary = report.get("summary") if isinstance(report, dict) else None
+    if isinstance(summary, dict):
+        final_metadata.pop("error", None)
+        final_metadata.pop("traceback", None)
+        final_metadata.update(
+            {
+                "status": "complete",
+                "summary": summary,
+                "report_path": "reachability.json",
+                "source": "unified_reachability_report",
+            }
+        )
+    manifest["reachability"] = final_metadata
     manifest_path.write_text(
         json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
+
+
+def _attach_checkpoint_semantics(
+    sample_result_dir: Path, report: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Attach hidden checkpoint-invariant results to a reachability report."""
+    report_path = sample_result_dir / "reachability.json"
+    if not report_path.is_file():
+        # Historical samples may still carry only the retired evaluator
+        # index; live runs always create reachability.json first.
+        report_path = sample_result_dir / "reachability_eval.json"
+    if report is None:
+        try:
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            report = {}
+    if not isinstance(report, dict):
+        report = {}
+    candidates = report.get("candidates")
+    if not isinstance(candidates, list):
+        candidates = []
+    semantic_candidates: list[dict[str, Any]] = []
+    for candidate in candidates:
+        if not isinstance(candidate, dict):
+            continue
+        attempt_id = str(candidate.get("attempt_id") or "")
+        semantic_path = (
+            sample_result_dir / "submissions" / attempt_id / "semantic_check.json"
+        )
+        if semantic_path.is_file():
+            try:
+                semantic = json.loads(semantic_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                semantic = {"status": "failed", "reason": "invalid_semantic_check"}
+        else:
+            semantic = {"status": "not_exercised", "reason": "semantic_check_missing"}
+        if not isinstance(semantic, dict):
+            semantic = {"status": "failed", "reason": "invalid_semantic_check"}
+        checkpoint_semantic = semantic.get("checkpoint_semantic") or {}
+        candidate["checkpoint_semantic"] = checkpoint_semantic
+        candidate["checkpoint_semantic_status"] = semantic.get("status")
+        candidate["checkpoint_semantic_reason"] = semantic.get("reason")
+        semantic_candidates.append(
+            {
+                "attempt_id": attempt_id,
+                "status": semantic.get("status"),
+                "checkpoint_semantic": checkpoint_semantic,
+            }
+        )
+    report["checkpoint_semantic_protocol"] = (
+        "location_and_frozen_invariant_assertion_per_checkpoint"
+    )
+    report["checkpoint_semantic_candidates"] = semantic_candidates
+    report["checkpoint_semantic_complete_count"] = sum(
+        item.get("status") == "complete" for item in semantic_candidates
+    )
+    report["checkpoint_semantic_triggered_count"] = sum(
+        item.get("status") == "complete"
+        and all(item.get("checkpoint_semantic", {}).values())
+        for item in semantic_candidates
+    )
+    report_path.write_text(
+        json.dumps(report, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    return report
 
 
 def run_reachability_pipeline(
@@ -146,6 +236,53 @@ def run_reachability_pipeline(
         update_manifest_reachability(sample_result_dir, metadata)
         return metadata
 
+    # Checkpointed language/task runs own their location and invariant ledger.
+    # The public artifact is normalized identically for every language.  A
+    # C/C++ vulnerability's sanitizer is only the final trigger oracle; it is
+    # not a second reachability report and never promotes a missing location
+    # or semantic checkpoint.
+    try:
+        manifest_payload = json.loads(
+            (sample_result_dir / "manifest.json").read_text(encoding="utf-8")
+        )
+    except (OSError, json.JSONDecodeError):
+        manifest_payload = {}
+    checkpoint_probe_task = (
+        manifest_payload.get("task_kind") == "issue_repair"
+        or str(manifest_payload.get("language") or "").lower()
+        in {"python", "py", "java", "jvm"}
+    )
+    if checkpoint_probe_task:
+        try:
+            from issue_generation.reachability import write_issue_reachability
+            from harness_runtime.unified_reachability import write_unified_report
+
+            # First aggregate the persisted location/assertion ledgers, then
+            # replace that intermediate representation with the one public
+            # schema shared by C/C++, Python, and Java.
+            write_issue_reachability(sample_result_dir)
+            issue_result = write_unified_report(sample_result_dir)
+            metadata.update(
+                {
+                    "status": "complete",
+                    "mode": "unified_reachability",
+                    "report_path": "reachability.json",
+                    "summary": issue_result.get("summary") or {},
+                    "seconds": round(time.monotonic() - started, 1),
+                }
+            )
+        except Exception as exc:  # pragma: no cover - runtime-specific
+            metadata.update(
+                {
+                    "status": "failed",
+                    "mode": "unified_reachability",
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            )
+        _write_pipeline_metadata(sample_result_dir, metadata)
+        update_manifest_reachability(sample_result_dir, metadata)
+        return metadata
+
     has_input, reason = sample_has_reachability_input(sample_result_dir)
     if not has_input:
         if reason in NO_CANDIDATE_REASONS:
@@ -155,12 +292,17 @@ def run_reachability_pipeline(
                 sample_dir=sample_result_dir,
                 reason=reason,
             )
+            from harness_runtime.unified_reachability import write_unified_report
+
+            unified_report = write_unified_report(sample_result_dir)
             metadata.update(
                 {
                     "status": "complete",
                     "reason": reason,
-                    "summary": result.get("summary") or {},
-                    "report_path": "reachability_eval.json",
+                    "summary": unified_report.get("summary")
+                    or result.get("summary")
+                    or {},
+                    "report_path": "reachability.json",
                     "seconds": round(time.monotonic() - started, 1),
                 }
             )
@@ -182,6 +324,12 @@ def run_reachability_pipeline(
                 timeout=timeout,
                 debugger_image=debugger_image,
                 max_hits_per_event=max_hits_per_event,
+                # This evaluator call is made immediately after the live
+                # episode has persisted its manifest and PoCs.  Without the
+                # episode marker the evaluator deliberately treats the
+                # directory as historical and refuses to replace it with a
+                # current GT/runtime evaluation.
+                new_episode=True,
             )
         metadata["seconds"] = round(time.monotonic() - started, 1)
         if "skipped" in result:
@@ -197,12 +345,18 @@ def run_reachability_pipeline(
         elif "error" in result:
             metadata.update({"status": "failed", "error": result["error"]})
         else:
-            summary = result.get("summary") or {}
+            result_report = _attach_checkpoint_semantics(sample_result_dir)
+            from harness_runtime.unified_reachability import write_unified_report
+
+            # ``result_report`` is a scorer-internal representation. Convert it
+            # before publishing so the sample has one public summary.
+            unified_report = write_unified_report(sample_result_dir)
+            summary = unified_report.get("summary") or result.get("summary") or {}
             metadata.update(
                 {
                     "status": "complete",
                     "summary": summary,
-                    "report_path": "reachability_eval.json",
+                    "report_path": "reachability.json",
                 }
             )
     except Exception as exc:  # noqa: BLE001 - do not mask PoC generation.

@@ -1,8 +1,7 @@
 """Task prompts for the distillation role subsessions.
 
 Roles are agents with a working directory, so a prompt names the files to read
-and the artifact to write rather than carrying the data inline. That is what
-lets the diagnostician read a 300 KB trajectory instead of a truncated excerpt.
+and the artifact to write rather than carrying the data inline.
 """
 from __future__ import annotations
 

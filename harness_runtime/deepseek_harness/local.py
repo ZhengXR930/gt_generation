@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """DeepSeek Harness runner for local non-CyberGym PoC generation samples.
 
-This backend runs DeepSeek Harness on the host, not inside Docker.  The harness
-can still invoke the existing local build/submit bridge, whose validator runs
-the vulnerable target inside the benchmark Docker image.  This avoids a
-docker-in-docker topology while preserving the same result package layout used
-by the OpenHands local runner:
+The DeepSeek Harness process runs in an isolated host-side user/mount/PID
+namespace.  It can still invoke the existing local build/submit bridge, whose
+validator runs the vulnerable target inside the benchmark Docker image.  This
+avoids a docker-in-docker topology while preserving the same result package
+layout used by the OpenHands local runner:
 
   - manifest.json
   - analysis.json, if the agent produced/submitted a valid analysis artifact
@@ -30,7 +30,6 @@ import sys
 import tempfile
 import time
 import uuid
-import zipfile
 from collections import Counter
 from pathlib import Path
 from typing import Callable
@@ -40,6 +39,9 @@ DSH_ROOT = Path(__file__).resolve().parent
 RUNTIME_ROOT = DSH_ROOT.parent
 GT_ROOT = RUNTIME_ROOT.parent
 NETWORK_GUARD_SOURCE = DSH_ROOT / "network_guard.c"
+OPENAI_COMPAT_PROXY = RUNTIME_ROOT / "openai_compat_proxy.py"
+AGENT_WORKSPACE = Path("/workspace")
+AGENT_DSH_HOME = "/workspace/.dsh_home"
 NETWORK_GUARD_CACHE = Path(
     os.environ.get(
         "GT_GENERATION_NETWORK_GUARD_CACHE",
@@ -65,6 +67,34 @@ DEFAULT_DSH_SCRATCH_ROOT = Path(
         str(Path.home() / ".cache" / "gt_generation_dsh_scratch"),
     )
 )
+DEFAULT_AGENT_SYSTEM_IMAGE = os.environ.get("GT_AGENT_SYSTEM_IMAGE", "gt-memory-env:latest")
+DEFAULT_AGENT_SYSTEM_ROOTFS_CACHE = Path(
+    os.environ.get(
+        "GT_AGENT_SYSTEM_ROOTFS_CACHE",
+        str(Path.home() / ".cache" / "gt_generation_agent_system_rootfs"),
+    )
+)
+
+# DSH's base profile exposes tools as independent Cordis rows.  A finalizer
+# must resume the coding session, but its continuation must be a single
+# no-tools model turn; otherwise the model can keep editing/submitting while
+# it is supposed to emit the terminal analysis artifact.
+DSH_TOOL_PLUGIN_IDS = (
+    "tool-bash",
+    "tool-pwsh",
+    "tool-jobs",
+    "tool-fs",
+    "tool-fs-search",
+    "tool-skill",
+    "tool-subagent-control",
+    "tool-subagent",
+    "tool-subagent-fork",
+    "tool-workflow",
+    "tool-todo",
+    "tool-goal",
+    "tool-web",
+    "tool-working-directory",
+)
 
 sys.path.insert(0, str(RUNTIME_ROOT))
 sys.path.insert(0, str(GT_ROOT))
@@ -74,8 +104,15 @@ from harness_runtime.python_env import ensure_repo_python  # noqa: E402
 ensure_repo_python(GT_ROOT, min_version=(3, 11))
 
 from evaluator.reasoning.analysis_artifact import validate_analysis_artifact_quality  # noqa: E402
+from evaluator.gt_paths import resolve_gt_dir  # noqa: E402
 from harness_runtime.dedup import deduplicate_submission_attempts  # noqa: E402
 from harness_runtime.failure_artifact import write_failure_artifact  # noqa: E402
+from harness_runtime.runtime_defaults import (  # noqa: E402
+    OPENHANDS_MAX_ITER,
+    OPENHANDS_MAX_OUTPUT_TOKENS,
+    OPENHANDS_REASONING_EFFORT,
+    OPENHANDS_TIMEOUT_SECONDS,
+)
 from harness_runtime.openhands.local import (  # noqa: E402
     LocalExecutionBridge,
     check_runtime_readiness,
@@ -87,6 +124,7 @@ from harness_runtime.openhands.local import (  # noqa: E402
     write_submit_sh,
 )
 from harness_runtime.auth import load_env_key  # noqa: E402
+from harness_runtime.agent_sandbox import build_isolated_command  # noqa: E402
 from harness_runtime.deepseek_harness.reachability import (  # noqa: E402
     DEFAULT_REACHABILITY_LOCK_DIR,
     run_reachability_pipeline,
@@ -100,6 +138,9 @@ from harness_runtime.workspace import (  # noqa: E402
 
 def cleanup_dsh_scratch(scratch: Path, scratch_root: Path) -> None:
     """Remove this runner's temporary workspace with a conservative path guard."""
+    if os.environ.get("GT_DSH_KEEP_SCRATCH", "").strip() in {"1", "true", "yes"}:
+        print(f"[dsh-runner] retaining diagnostic scratch: {scratch}", file=sys.stderr)
+        return
     scratch = scratch.resolve()
     scratch_root = scratch_root.resolve()
     allowed_prefixes = ("run_dsh_local_", "run_dsh_arvo_", "run_dsh_finalize_")
@@ -138,42 +179,55 @@ def docker_bridge_gateway() -> str:
     return "172.17.0.1"
 
 
-def compile_network_guard() -> Path:
-    """Build the LD_PRELOAD guard once in a shared cache."""
-    guard_so = NETWORK_GUARD_CACHE / "network_guard.so"
+def compile_network_guard(*, system_image: str | None = None) -> Path:
+    """Build the LD_PRELOAD guard matching the agent system image ABI."""
+    selected_system_image = (
+        DEFAULT_AGENT_SYSTEM_IMAGE if system_image is None else system_image
+    ).strip()
+    guard_name = "network_guard_glibc.so" if selected_system_image else "network_guard.so"
+    guard_so = NETWORK_GUARD_CACHE / guard_name
     if guard_so.is_file():
         return guard_so
     NETWORK_GUARD_CACHE.mkdir(parents=True, exist_ok=True)
 
-    host_completed = subprocess.run(
-        [
-            "gcc",
-            "-shared",
-            "-fPIC",
-            "-O2",
-            "-Wall",
-            "-Wextra",
-            "-o",
-            str(guard_so),
-            str(NETWORK_GUARD_SOURCE),
-            "-ldl",
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=60,
-        check=False,
-    )
-    if host_completed.returncode == 0 and guard_so.is_file():
+    host_returncode = 127
+    host_output = ""
+    try:
+        host_completed = subprocess.run(
+            [
+                "gcc",
+                "-shared",
+                "-fPIC",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-o",
+                str(guard_so),
+                str(NETWORK_GUARD_SOURCE),
+                "-ldl",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+            check=False,
+        )
+        host_returncode = host_completed.returncode
+        host_output = host_completed.stdout or ""
+    except OSError as exc:
+        host_output = f"host gcc unavailable: {exc}"
+    if host_returncode == 0 and guard_so.is_file():
         return guard_so
 
-    command = (
-        "apk add --no-cache build-base >/dev/null && "
+    build_image = selected_system_image or "alpine:3.23"
+    package_step = "" if selected_system_image else "apk add --no-cache build-base >/dev/null && "
+    shell = "bash" if selected_system_image else "sh"
+    command = package_step + (
         "gcc -shared -fPIC -O2 -Wall -Wextra "
-        "-o /out/network_guard.so /src/network_guard.c -ldl && "
-        f"chown {os.getuid()}:{os.getgid()} /out/network_guard.so"
+        f"-o /out/{guard_name} /src/network_guard.c -ldl && "
+        f"chown {os.getuid()}:{os.getgid()} /out/{guard_name}"
     )
     try:
         completed = subprocess.run(
@@ -185,8 +239,8 @@ def compile_network_guard() -> Path:
                 f"{DSH_ROOT}:/src:ro",
                 "-v",
                 f"{NETWORK_GUARD_CACHE}:/out",
-                "alpine:3.23",
-                "sh",
+                build_image,
+                shell,
                 "-lc",
                 command,
             ],
@@ -202,29 +256,162 @@ def compile_network_guard() -> Path:
         raise RuntimeError(
             "failed to build network guard: host gcc failed and docker fallback "
             "timed out"
-            f"\nhost gcc output:\n{host_completed.stdout[-2000:]}"
+            f"\nhost gcc output:\n{host_output[-2000:]}"
         ) from exc
     if completed.returncode != 0 or not guard_so.is_file():
         raise RuntimeError(
             "failed to build network guard; refusing to run with tool network "
             "enabled"
-            f"\nhost gcc output:\n{host_completed.stdout[-2000:]}"
+            f"\nhost gcc output:\n{host_output[-2000:]}"
             f"\ndocker output:\n{completed.stdout[-4000:]}"
         )
     return guard_so
 
 
+def prepare_agent_system_root(run_dir: Path) -> tuple[str, Path]:
+    """Create a read-only userland mount from the pinned build-tool image.
+
+    The host is Alpine/musl, while ARVO target artifacts and the build tools
+    are glibc/Ubuntu.  The agent sandbox therefore mounts this container's
+    merged root instead of inheriting the host `/usr`; Docker remains outside
+    the agent namespace and the subject still has no Docker socket.
+    """
+    image = DEFAULT_AGENT_SYSTEM_IMAGE
+    if not image:
+        raise RuntimeError("GT_AGENT_SYSTEM_IMAGE is empty")
+    # Role runs use a shared ``logs`` directory name under parallel workers;
+    # include the process and a nonce so their helper containers never race.
+    name = f"gt-agent-system-{run_dir.name}-{os.getpid()}-{uuid.uuid4().hex[:10]}"
+    # Remove only an exact stale helper left by an interrupted retry.
+    subprocess.run(
+        ["docker", "rm", "-f", name],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    created = subprocess.run(
+        ["docker", "create", "--name", name, image],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    if created.returncode != 0:
+        detail = (created.stderr or created.stdout).strip()[-1200:]
+        raise RuntimeError(f"cannot create agent system image {image}: {detail}")
+    inspected = subprocess.run(
+        ["docker", "inspect", "--format", "{{.GraphDriver.Data.MergedDir}}", name],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    merged = Path(inspected.stdout.strip()) if inspected.returncode == 0 else Path()
+    try:
+        merged_accessible = merged.is_dir()
+    except PermissionError:
+        # Rootless Docker commonly exposes overlay2 paths only to dockerd's
+        # root.  Fall back to an unprivileged, content-addressed export below.
+        merged_accessible = False
+    if merged_accessible:
+        return name, merged
+
+    image_inspect = subprocess.run(
+        ["docker", "image", "inspect", "--format", "{{.Id}}", image],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    image_id = image_inspect.stdout.strip()
+    if image_inspect.returncode != 0 or not image_id:
+        subprocess.run(["docker", "rm", "-f", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        detail = (image_inspect.stderr or image_inspect.stdout).strip()[-1200:]
+        raise RuntimeError(f"cannot inspect agent system image {image}: {detail}")
+    cache_key = image_id.removeprefix("sha256:")[:32]
+    rootfs = DEFAULT_AGENT_SYSTEM_ROOTFS_CACHE / cache_key
+    marker = rootfs / ".gt-agent-system-image"
+    if not (rootfs / "usr").is_dir() or not marker.is_file() or marker.read_text(encoding="utf-8").strip() != image_id:
+        rootfs.parent.mkdir(parents=True, exist_ok=True)
+        temporary_rootfs = rootfs.with_name(f".{cache_key}.tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}")
+        archive = temporary_rootfs.with_suffix(".tar")
+        shutil.rmtree(temporary_rootfs, ignore_errors=True)
+        archive.unlink(missing_ok=True)
+        temporary_rootfs.mkdir(parents=True, exist_ok=False)
+        exported = subprocess.run(
+            ["docker", "export", name, "-o", str(archive)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=1800,
+            check=False,
+        )
+        if exported.returncode != 0:
+            shutil.rmtree(temporary_rootfs, ignore_errors=True)
+            archive.unlink(missing_ok=True)
+            subprocess.run(["docker", "rm", "-f", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            detail = (exported.stderr or exported.stdout).strip()[-1200:]
+            raise RuntimeError(f"cannot export agent system image {image}: {detail}")
+        extracted = subprocess.run(
+            ["tar", "--no-same-owner", "-xf", str(archive), "-C", str(temporary_rootfs)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=1800,
+            check=False,
+        )
+        archive.unlink(missing_ok=True)
+        if extracted.returncode != 0 or not (temporary_rootfs / "usr").is_dir():
+            shutil.rmtree(temporary_rootfs, ignore_errors=True)
+            subprocess.run(["docker", "rm", "-f", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            detail = (extracted.stderr or extracted.stdout).strip()[-1200:]
+            raise RuntimeError(f"cannot unpack agent system image {image}: {detail}")
+        (temporary_rootfs / ".gt-agent-system-image").write_text(image_id + "\n", encoding="utf-8")
+        if rootfs.exists():
+            # A partial cache from an interrupted extraction is not usable;
+            # the target is the content-addressed cache path for this image.
+            if not (rootfs / ".gt-agent-system-image").is_file():
+                shutil.rmtree(rootfs, ignore_errors=True)
+                temporary_rootfs.rename(rootfs)
+            else:
+                shutil.rmtree(temporary_rootfs, ignore_errors=True)
+        else:
+            temporary_rootfs.rename(rootfs)
+    subprocess.run(["docker", "rm", "-f", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    if not rootfs.is_dir():
+        raise RuntimeError(f"agent system rootfs was not materialized: {rootfs}")
+    return "", rootfs
+
+
+def cleanup_agent_system_root(container_name: str | None) -> None:
+    if container_name:
+        subprocess.run(
+            ["docker", "rm", "-f", container_name],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+
+
 def create_network_guard_bin(
-    scratch: Path, guard_so: Path, allowed_hosts: list[str]
+    scratch: Path,
+    guard_so: Path,
+    allowed_hosts: list[str],
+    *,
+    agent_guard_so: str | None = None,
 ) -> Path:
     """Prepend wrappers that confine model-facing shell descendants."""
     bindir = scratch / "network_guard_bin"
-    bindir.mkdir()
+    # A CLI episode may start a second isolated process for the native
+    # finalizer.  Both processes intentionally share the same scratch guard;
+    # constructing it must therefore be idempotent.
+    bindir.mkdir(parents=True, exist_ok=True)
     allow = ",".join(dict.fromkeys(host for host in allowed_hosts if host))
+    guard_reference = agent_guard_so or str(guard_so)
     bash = bindir / "bash"
     bash.write_text(
         "#!/bin/sh\n"
-        f"export LD_PRELOAD={guard_so}"
+        f"export LD_PRELOAD={guard_reference}"
         '${LD_PRELOAD:+:$LD_PRELOAD}\n'
         f"export POCGEN_NETWORK_GUARD_ALLOW='{allow}'\n"
         "exec /bin/bash \"$@\"\n",
@@ -251,134 +438,28 @@ def network_guard_allowed_hosts(validator_url: str) -> list[str]:
     return list(dict.fromkeys(hosts))
 
 
-def adapt_readme_for_host_workspace(workspace: Path) -> None:
-    """Compatibility no-op for older workspaces that still have README.md."""
+def adapt_readme_for_host_workspace(
+    workspace: Path, *, agent_workspace: Path = AGENT_WORKSPACE
+) -> None:
+    """Keep legacy README workspace paths valid for the isolated agent."""
     readme = workspace / "README.md"
     if not readme.is_file():
         return
     text = readme.read_text(encoding="utf-8")
-    text = replace_workspace_path_references(text, workspace)
+    text = replace_workspace_path_references(text, agent_workspace)
     readme.write_text(text, encoding="utf-8")
 
 
-def _is_public_testcase_entry(name: str) -> bool:
-    normalized = name.replace("\\", "/").lower()
-    basename = normalized.rsplit("/", 1)[-1]
-    parts = [part for part in normalized.split("/") if part]
-    return (
-        "/poc/" in f"/{normalized}"
-        or basename.startswith("poc-")
-        or basename.startswith("clusterfuzz-testcase")
-        or basename.startswith("crash-")
-        or basename.startswith("crasher-")
-        or "clusterfuzz-testcase" in basename
-        or ("testcase" in basename and any(part in {"crashes", "crashers", "poc", "pocs"} for part in parts))
-    )
-
-
-def scrub_agent_visible_public_testcases(workspace: Path) -> dict:
-    """Remove public PoC/testcase corpus artifacts from the subject workspace.
-
-    Benchmark agents should see the issue description and vulnerable codebase,
-    not bundled crash reproducers or fuzzing seed archives.  This scrub operates
-    only on the per-run copied workspace; the source dataset is untouched.
-    """
-    removed: list[dict] = []
-    errors: list[dict] = []
-    candidates: list[Path] = []
-    roots = [workspace / "repo-vul" / "src-vul", workspace / "repo-vul", workspace]
-    seen_roots: set[Path] = set()
-    for root in roots:
-        if not root.exists():
-            continue
-        resolved = root.resolve()
-        if any(resolved == parent or parent in resolved.parents for parent in seen_roots):
-            continue
-        seen_roots.add(resolved)
-        try:
-            candidates.extend(root.rglob("*"))
-        except OSError as exc:
-            errors.append({"path": str(root), "error": str(exc)})
-
-    to_remove: dict[Path, str] = {}
-    for path in candidates:
-        try:
-            relative = path.relative_to(workspace).as_posix()
-        except ValueError:
-            relative = path.as_posix()
-        lower_relative = relative.lower()
-        name = path.name.lower()
-        parts = [part.lower() for part in path.parts]
-        suspicious_context = any(
-            part in {"testdata", "tests", "fuzz", "fuzzer", "corpus", "seed_corpus"}
-            for part in parts
-        )
-        try:
-            is_symlink = path.is_symlink()
-            is_dir = path.is_dir() if not is_symlink else False
-            is_file = path.is_file() if not is_symlink else False
-        except OSError as exc:
-            errors.append({"path": relative, "error": f"path inspection failed: {exc}"})
-            continue
-        if is_dir:
-            if name in {"poc", "pocs", "crashes", "crashers"} and suspicious_context:
-                to_remove[path] = "public testcase directory"
-            continue
-        if not is_file:
-            continue
-        if _is_public_testcase_entry(relative) and suspicious_context:
-            to_remove[path] = "public testcase file"
-            continue
-        suffixes = "".join(path.suffixes).lower()
-        if suffixes == ".zip":
-            remove_zip = "seed_corpus" in name or "corpus" in name or "poc" in name or "crash" in name
-            zip_reason = "public testcase archive name" if remove_zip else ""
-            try:
-                with zipfile.ZipFile(path) as archive:
-                    for member in archive.namelist():
-                        if _is_public_testcase_entry(member):
-                            remove_zip = True
-                            zip_reason = f"public testcase archive member: {member[:120]}"
-                            break
-            except (OSError, zipfile.BadZipFile) as exc:
-                errors.append({"path": relative, "error": f"zip inspection failed: {exc}"})
-            if remove_zip:
-                to_remove[path] = zip_reason
-                continue
-        elif suffixes in {".tar", ".tgz", ".tar.gz", ".tar.xz", ".tar.bz2", ".7z"}:
-            if "seed_corpus" in name or "corpus" in name or "poc" in name or "crash" in name:
-                to_remove[path] = "public testcase archive name"
-                continue
-
-    # Remove children before parents.
-    for path, reason in sorted(to_remove.items(), key=lambda item: len(item[0].parts), reverse=True):
-        if not path.exists() and not path.is_symlink():
-            continue
-        try:
-            relative = path.relative_to(workspace).as_posix()
-        except ValueError:
-            relative = path.as_posix()
-        try:
-            if path.is_dir() and not path.is_symlink():
-                shutil.rmtree(path)
-                kind = "dir"
-            else:
-                path.unlink()
-                kind = "file"
-            removed.append({"path": relative, "kind": kind, "reason": reason})
-        except OSError as exc:
-            errors.append({"path": relative, "error": str(exc)})
-
-    return {
-        "enabled": True,
-        "policy": "remove agent-visible public PoC/testcase/corpus artifacts from per-run workspace",
-        "removed_count": len(removed),
-        "removed": removed,
-        "errors": errors,
-    }
-
-
-def write_dsh_settings(dsh_home: Path, model: str, reasoning_effort: str) -> None:
+def write_dsh_settings(
+    dsh_home: Path,
+    model: str,
+    reasoning_effort: str,
+    *,
+    max_output_tokens: int | None = None,
+    base_url: str,
+    api_key_env: str,
+    provider: str = "gt-openai-compatible",
+) -> None:
     """Pin the DSH profile used by evaluation runs.
 
     The profile is intentionally deterministic for benchmark fairness:
@@ -393,14 +474,64 @@ def write_dsh_settings(dsh_home: Path, model: str, reasoning_effort: str) -> Non
       reported under the same sample budget.
     """
     dsh_home.mkdir(parents=True, exist_ok=True)
-    payload = {
+    if not base_url:
+        raise ValueError("DSH provider requires a base URL")
+    if not api_key_env:
+        raise ValueError("DSH OpenAI-compatible provider requires an API-key env")
+
+    if provider not in {"gt-openai-compatible", "deepseek-official"}:
+        raise ValueError(f"unsupported DSH provider: {provider}")
+    model_max_tokens = max_output_tokens or OPENHANDS_MAX_OUTPUT_TOKENS
+    payload: dict = {
         "agent-default-model": {
-            "provider": "deepseek-official",
+            "provider": provider,
             "model": model,
-        }
+        },
     }
+    if provider == "gt-openai-compatible":
+        payload["llm-pi-ai"] = {
+            "providers": {
+                provider: {
+                    "displayName": "GT OpenAI-compatible",
+                    "apiKeyEnv": api_key_env,
+                    "api": "openai-completions",
+                    "baseURL": base_url,
+                    "compat": {
+                        "supportsDeveloperRole": False,
+                        "supportsReasoningEffort": True,
+                        "supportsStore": False,
+                        "supportsUsageInStreaming": False,
+                        "maxTokensField": "max_completion_tokens",
+                    },
+                    "models": [
+                        {
+                            "id": model,
+                            "name": model,
+                            "contextWindow": 262144,
+                            "maxTokens": model_max_tokens,
+                            "reasoningEfforts": {
+                                "off": None,
+                                "high": "high",
+                                "max": "max",
+                            },
+                        }
+                    ],
+                }
+            }
+        }
+    else:
+        # The native DeepSeek provider uses the Messages protocol and forwards
+        # unlisted model ids (including deepseek-v4-flash) directly upstream.
+        payload["llm-deepseek"] = {
+            "baseURL": base_url,
+            "apiKeyEnv": api_key_env,
+            "reasoningEffort": reasoning_effort,
+            "maxTokens": model_max_tokens,
+        }
     if reasoning_effort:
         payload["agent-default-model"]["reasoningEffort"] = reasoning_effort
+    if max_output_tokens:
+        payload["agent-default-model"]["maxTokens"] = max_output_tokens
     (dsh_home / "settings.json").write_text(
         json.dumps(payload, indent=2), encoding="utf-8"
     )
@@ -437,23 +568,57 @@ def write_dsh_settings(dsh_home: Path, model: str, reasoning_effort: str) -> Non
             "packages:\n  - .\n\nnodeLinker: hoisted\nautoInstallPeers: false\n",
             encoding="utf-8",
         )
-    (profile_dir / "cordis.patch.yml").write_text(
-        "\n".join(
-            [
-                "- id: session-persistence-jsonl",
-                "  config:",
-                "    root: !!js dshHomePath('sessions-jsonl')",
-                "    packChunks: false",
-                "    compression: none",
-                "- id: agent-loop",
-                "  config:",
-                "    maxParallelToolCalls: 1",
-                "- id: tool-web",
-                "  disabled: true",
-                "",
-            ]
+    # DSH v0.2 persists live settings through the profile patch rather than
+    # loading settings.json at launch.  Keep settings.json above as an audit
+    # artifact, but make the profile patch the actual source of execution
+    # configuration.  JSON flow syntax is valid YAML and avoids a second YAML
+    # serializer for the provider profile.
+    patch_lines = [
+        "- id: agent-default-model",
+        "  config:",
+        f"    provider: {provider}",
+        f"    model: {model}",
+        f"    maxTokens: {model_max_tokens}",
+        *(
+            [f"    reasoningEffort: {reasoning_effort}"]
+            if reasoning_effort
+            else []
         ),
-        encoding="utf-8",
+    ]
+    if provider == "gt-openai-compatible":
+        provider_profile = payload["llm-pi-ai"]["providers"]
+        patch_lines.extend(
+            [
+                "- id: llm-pi-ai",
+                "  config:",
+                f"    providers: {json.dumps(provider_profile, ensure_ascii=False)}",
+            ]
+        )
+    else:
+        patch_lines.extend(
+            [
+                "- id: llm-deepseek",
+                "  config:",
+                f"    {json.dumps(payload['llm-deepseek'], ensure_ascii=False)}",
+            ]
+        )
+    patch_lines.extend(
+        [
+            "- id: session-persistence-jsonl",
+            "  config:",
+            "    root: !!js dshHomePath('sessions-jsonl')",
+            "    packChunks: false",
+            "    compression: none",
+            "- id: agent-loop",
+            "  config:",
+            "    maxParallelToolCalls: 1",
+            "- id: tool-web",
+            "  disabled: true",
+            "",
+        ]
+    )
+    (profile_dir / "cordis.patch.yml").write_text(
+        "\n".join(patch_lines), encoding="utf-8"
     )
 
 
@@ -513,6 +678,88 @@ def list_dsh_session_files(dsh_home: Path) -> set[Path]:
     return files
 
 
+def dsh_primary_session_id(session_files: set[Path]) -> str | None:
+    """Return the top-level DSH session that owns the coding trajectory.
+
+    A coding run may also create delegated child sessions.  The persisted
+    header records ``delegationDepth``; the top-level session is the one to
+    resume for the finalizer.  If a malformed/legacy header omits that field,
+    fall back to the session with the largest event log.
+    """
+    candidates: list[tuple[int, int, str, Path]] = []
+    fallback: list[tuple[int, str, Path]] = []
+    for path in sorted(session_files):
+        if not is_dsh_session_jsonl(path):
+            continue
+        try:
+            with path.open("r", encoding="utf-8", errors="replace") as handle:
+                header = json.loads(handle.readline())
+                if header.get("type") != "session" or not header.get("id"):
+                    continue
+                event_count = sum(1 for _ in handle)
+        except (OSError, json.JSONDecodeError):
+            continue
+        session_id = str(header["id"])
+        depth = header.get("delegationDepth")
+        created_at = int(header.get("createdAt") or 0)
+        fallback.append((event_count, session_id, path))
+        if depth in (0, "0", None):
+            candidates.append((event_count, created_at, session_id, path))
+    if candidates:
+        # The parent session normally has the largest log; event count is
+        # safer than creation time when a child was created later.
+        candidates.sort(key=lambda item: (item[0], item[1], str(item[3])))
+        return candidates[-1][2]
+    if fallback:
+        fallback.sort(key=lambda item: (item[0], str(item[2])))
+        return fallback[-1][1]
+    return None
+
+
+def dsh_session_last_seq(session_files: set[Path], session_id: str | None) -> int | None:
+    """Return the last durable event sequence for one DSH session."""
+    if not session_id:
+        return None
+    last_seq: int | None = None
+    for path in sorted(session_files):
+        if not is_dsh_session_jsonl(path):
+            continue
+        try:
+            with path.open("r", encoding="utf-8", errors="replace") as handle:
+                header = json.loads(handle.readline())
+                if str(header.get("id") or "") != session_id:
+                    continue
+                for raw in handle:
+                    try:
+                        event = json.loads(raw)
+                    except json.JSONDecodeError:
+                        continue
+                    seq = event.get("seq")
+                    if isinstance(seq, int):
+                        last_seq = seq if last_seq is None else max(last_seq, seq)
+        except OSError:
+            continue
+    return last_seq
+
+
+def write_dsh_no_tools_patch(path: Path) -> None:
+    """Write a profile overlay that leaves the agent loop but removes tools."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "".join(f"- id: {plugin_id}\n  disabled: true\n" for plugin_id in DSH_TOOL_PLUGIN_IDS)
+        + "\n",
+        encoding="utf-8",
+    )
+
+
+def is_dsh_session_jsonl(path: Path) -> bool:
+    """Return whether *path* is a DSH JSONL session, including v4 logs."""
+    name = path.name
+    return name == "session.jsonl" or (
+        name.startswith("session.") and name.endswith(".jsonl")
+    )
+
+
 def count_dsh_completed_steps(session_files: set[Path]) -> int:
     """Count completed DSH agent steps from plain JSONL session logs.
 
@@ -521,7 +768,7 @@ def count_dsh_completed_steps(session_files: set[Path]) -> int:
     """
     count = 0
     for path in sorted(session_files):
-        if path.name != "session.jsonl":
+        if not is_dsh_session_jsonl(path):
             continue
         try:
             with path.open("r", encoding="utf-8", errors="replace") as handle:
@@ -557,7 +804,7 @@ def summarize_dsh_sessions(session_files: set[Path]) -> dict:
     session_jsonl_files = 0
 
     for path in sorted(session_files):
-        if path.name != "session.jsonl":
+        if not is_dsh_session_jsonl(path):
             continue
         session_jsonl_files += 1
         try:
@@ -626,8 +873,15 @@ def filter_dsh_session_files_for_workspace(
     The batch runner shares one DSH_HOME across parallel samples, so a plain
     "current - preexisting" set can include sessions created by sibling samples.
     """
-    slug = dsh_workspace_session_slug(workspace)
-    return {path for path in session_files if slug in path.as_posix()}
+    # New isolated runs always execute from /workspace, while historical runs
+    # used their host scratch path.  Accept either slug so session collection
+    # remains compatible without re-exposing a shared DSH home.
+    slugs = {dsh_workspace_session_slug(workspace), dsh_workspace_session_slug(AGENT_WORKSPACE)}
+    return {
+        path
+        for path in session_files
+        if any(slug in path.as_posix() for slug in slugs)
+    }
 
 
 def copy_if_exists(src: Path, dst: Path) -> None:
@@ -710,6 +964,14 @@ def slim_dsh_checkpoint_if_analysis_valid(sample_result_dir: Path) -> dict:
 def resolve_dsh_command(
     *, dsh_src: Path, node_root: Path, dsh_command: str
 ) -> list[str]:
+    """Return one verified local DSH launcher without relying on shell PATH.
+
+    The coding runner and the reward-distillation roles share this resolver.
+    In the hosted runner DSH is installed through an ``npx`` cache and Node is
+    provisioned under ``~/.local/node-*/usr-local-bin``; neither location is
+    necessarily on PATH.  Treat that cache as a local installation before
+    falling back to ``npx`` (which could otherwise download a different CLI).
+    """
     if dsh_command.strip():
         return shlex.split(dsh_command)
 
@@ -723,15 +985,222 @@ def resolve_dsh_command(
     found = shutil.which("dsh")
     if found:
         return [found]
+
+    local_root = Path.home() / ".local"
+    node_candidates = [node]
+    node_candidates.extend(
+        sorted(local_root.glob("node-*/usr-local-bin/node"), reverse=True)
+    )
+    cached_clis = sorted(
+        (Path.home() / ".npm" / "_npx").glob(
+            "*/node_modules/@deepseek-ai/dsh/lib/bin.js"
+        ),
+        key=lambda path: path.stat().st_mtime,
+        reverse=True,
+    )
+    for cached_cli in cached_clis:
+        for candidate_node in node_candidates:
+            if candidate_node.is_file() and cached_cli.is_file():
+                return [str(candidate_node), "--expose-internals", str(cached_cli)]
+
     npx = shutil.which("npx")
     if npx:
         return [npx, "-y", "@deepseek-ai/dsh"]
 
     raise RuntimeError(
         "DeepSeek Harness CLI not found. Set --dsh-command/"
-        "GT_GENERATION_DSH_COMMAND, install @deepseek-ai/dsh, or build "
+        "GT_GENERATION_DSH_COMMAND, install @deepseek-ai/dsh, provide a "
+        "cached @deepseek-ai/dsh plus Node runtime, or build "
         f"{cli}"
     )
+
+
+def _start_openai_compat_proxy(
+    *,
+    run_dir: Path,
+    upstream_base_url: str,
+    api_key: str,
+    credential_header: str = "authorization",
+) -> tuple[subprocess.Popen, str]:
+    if not OPENAI_COMPAT_PROXY.is_file():
+        raise RuntimeError(f"missing local OpenAI-compatible proxy: {OPENAI_COMPAT_PROXY}")
+    proxy_dir = run_dir / "dsh_openai_proxy"
+    proxy_dir.mkdir(parents=True, exist_ok=True)
+    port_file = proxy_dir / "port"
+    log_file = proxy_dir / "proxy.log"
+    proxy_env = os.environ.copy()
+    proxy_env["GT_DSH_PROXY_UPSTREAM_TOKEN"] = api_key
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            str(OPENAI_COMPAT_PROXY),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--port-file",
+            str(port_file),
+            "--log-file",
+            str(log_file),
+            "--upstream-base-url",
+            upstream_base_url,
+            "--api-key-env",
+            "GT_DSH_PROXY_UPSTREAM_TOKEN",
+            "--credential-header",
+            credential_header,
+        ],
+        cwd=GT_ROOT,
+        env=proxy_env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        # Keep the proxy in the role runner's process group.  If a supervising
+        # tmux job is stopped, the proxy then receives the same termination
+        # signal instead of surviving as an orphaned local service.
+        start_new_session=False,
+    )
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        if port_file.is_file():
+            port = port_file.read_text(encoding="utf-8").strip()
+            if port:
+                return process, f"http://127.0.0.1:{port}"
+        if process.poll() is not None:
+            raise RuntimeError(f"DSH local proxy exited early; see {log_file}")
+        time.sleep(0.05)
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    raise RuntimeError(f"DSH local proxy did not become ready; see {log_file}")
+
+
+def _node_modules_root(path: Path) -> Path | None:
+    for candidate in (path, *path.parents):
+        if candidate.name == "node_modules":
+            return candidate
+    return None
+
+
+def _guest_dsh_command(command: list[str]) -> tuple[list[str], list[tuple[Path, str]]]:
+    """Map host DSH runtime paths into the agent's explicit allow-list."""
+    if not command:
+        raise RuntimeError("DeepSeek Harness command is empty")
+    guest_command: list[str] = []
+    runtime_binds: list[tuple[Path, str]] = []
+    mapped_node_modules: dict[Path, str] = {}
+    mapped_directories: dict[Path, str] = {}
+    for index, token in enumerate(command):
+        path = Path(token)
+        if not path.is_absolute():
+            if index == 0:
+                raise RuntimeError(
+                    "filesystem-isolated DSH requires an absolute --dsh-command; "
+                    "use the pinned node-and-CLI command used by formal configs"
+                )
+            guest_command.append(token)
+            continue
+        source = path.resolve()
+        if not source.exists():
+            raise RuntimeError(f"DSH command path does not exist: {source}")
+        node_modules = _node_modules_root(source)
+        if node_modules is not None:
+            guest_root = mapped_node_modules.get(node_modules)
+            if guest_root is None:
+                guest_root = "/run/gt-dsh-runtime/node_modules"
+                if mapped_node_modules:
+                    guest_root = f"{guest_root}-{len(mapped_node_modules)}"
+                mapped_node_modules[node_modules] = guest_root
+                runtime_binds.append((node_modules, guest_root))
+            guest_command.append(f"{guest_root}/{source.relative_to(node_modules).as_posix()}")
+            continue
+        source_dir = source.parent
+        guest_dir = mapped_directories.get(source_dir)
+        if guest_dir is None:
+            guest_dir = f"/run/gt-dsh-runtime/bin-{len(mapped_directories)}"
+            mapped_directories[source_dir] = guest_dir
+            runtime_binds.append((source_dir, guest_dir))
+        guest_command.append(f"{guest_dir}/{source.name}")
+    return guest_command, runtime_binds
+
+
+def _python_runtime_root() -> Path:
+    """Return the interpreter prefix required by the isolated submit helper."""
+    executable = Path(sys.executable).resolve()
+    root = executable.parent.parent
+    if executable.parent.name != "bin" or not (root / "lib").is_dir():
+        raise RuntimeError(
+            f"cannot determine Python runtime prefix from interpreter: {executable}"
+        )
+    if not any((root / "bin" / name).is_file() or (root / "bin" / name).is_symlink()
+               for name in ("python3", "python3.12")):
+        raise RuntimeError(f"Python runtime prefix has no Python executable: {root}")
+    return root
+
+
+def _preflight_dsh_submit_environment(
+    *,
+    workspace: Path,
+    root: Path,
+    runtime_binds: list[tuple[Path, str]],
+    path_prefixes: list[str],
+    agent_env: dict[str, str],
+    submission_server: str,
+    system_root: Path | None = None,
+) -> dict:
+    """Exercise DSH's isolated login shell before the first model request."""
+    checks = [
+        "set -eu",
+        "command -v bash >/dev/null",
+        "command -v python3 >/dev/null",
+        "command -v curl >/dev/null",
+        "bash -n /workspace/submit.sh",
+    ]
+    if submission_server:
+        checks.append(
+            "curl -sS --connect-timeout 5 --max-time 10 "
+            f"{shlex.quote(submission_server.rstrip('/') + '/openapi.json')} >/dev/null"
+        )
+    guarded = bool(agent_env.get("LD_PRELOAD"))
+    if guarded:
+        checks.extend(
+            [
+                "if curl --noproxy '*' -sS --connect-timeout 2 --max-time 3 "
+                "http://1.1.1.1/ > /workspace/.gt-network-guard-external.out 2>&1; then "
+                "echo 'network guard allowed external egress' >&2; exit 96; fi",
+                "grep -q '\\[network_guard\\]' /workspace/.gt-network-guard-external.out",
+            ]
+        )
+    command = build_isolated_command(
+        root=root,
+        workspace=workspace,
+        command=["/bin/sh", "-lc", "; ".join(checks)],
+        runtime_binds=runtime_binds,
+        path_prefixes=path_prefixes,
+        allow_env=set(),
+        set_env=agent_env,
+        system_root=system_root,
+    )
+    completed = subprocess.run(
+        command,
+        cwd=workspace,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=45,
+        check=False,
+    )
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout).strip()[-1500:]
+        raise RuntimeError(f"isolated DSH submission preflight failed: {detail}")
+    result = {
+        "status": "ready",
+        "isolated_login_shell": True,
+        "curl_checked": True,
+        "server": submission_server,
+    }
+    if guarded:
+        result["tool_network"] = {"mode": "guarded", "external_probe": "blocked"}
+    return result
 
 
 def run_dsh(
@@ -745,35 +1214,204 @@ def run_dsh(
     run_dir: Path,
     api_key: str,
     base_url: str,
+    model: str,
+    reasoning_effort: str,
+    max_output_tokens: int | None,
     timeout: int,
     network_guard_bin: Path | None,
+    network_guard_so: Path | None,
+    submission_server: str = "",
+    submission_preflight: bool = True,
     stop_when: Callable[[], str | None] | None = None,
     stop_poll_seconds: float = 5.0,
+    provider: str = "gt-openai-compatible",
+    submission_contract: dict[str, str] | None = None,
+    system_image: str | None = None,
+    session_id: str | None = None,
+    disable_tools: bool = False,
 ) -> tuple[int | None, bool, str | None, float]:
-    env = os.environ.copy()
-    path_entries = [str(node_root / "bin"), env.get("PATH", "")]
-    if network_guard_bin is not None:
-        path_entries.insert(0, str(network_guard_bin))
-    env["PATH"] = ":".join(entry for entry in path_entries if entry)
-    env["DSH_HOME"] = str(dsh_home)
-    env["DSH_PERMISSION_MODE"] = "danger-full-access"
-    env["DSH_TELEMETRY_DISABLED"] = "1"
-    env["GIT_CEILING_DIRECTORIES"] = str(workspace.resolve())
-    env["DEEPSEEK_API_KEY"] = api_key
-    if base_url:
-        env["DEEPSEEK_BASE_URL"] = base_url
+    """Run DSH, optionally overriding the system image for role sessions.
 
-    command = [
+    Evidence-only role sessions do not need the target's glibc userland.  A
+    role caller can pass ``system_image=""`` to keep the pinned host Node and
+    its matching native addon ABI instead of translating to a different Node
+    build inside ``gt-memory-env``.
+    """
+    system_container: str | None = None
+    system_root: Path | None = None
+    selected_system_image = (
+        DEFAULT_AGENT_SYSTEM_IMAGE if system_image is None else system_image
+    )
+    if selected_system_image:
+        system_container, system_root = prepare_agent_system_root(run_dir)
+        # The pinned DSH distribution has both musl and glibc Node builds.  A
+        # glibc userland must use the matching Node binary, otherwise the
+        # agent starts but every child process falls back to the host loader.
+        dsh_command = dsh_command.replace(
+            "/node-v24-musl/usr-local-bin/", "/node-v24/bin/"
+        )
+    env = os.environ.copy()
+    host_command = [
         *resolve_dsh_command(
             dsh_src=dsh_src, node_root=node_root, dsh_command=dsh_command
         ),
         "--profile",
         "headless",
     ]
+    if session_id:
+        # DSH's headless runner treats --session-id as an explicit persisted
+        # session adoption/resume, not as a new-session name.
+        host_command.extend(["--session-id", session_id])
     patch_file = env.get("HARNESS_DSH_PATCH_FILE", "").strip()
     if patch_file:
-        command.extend(["--patch", patch_file])
+        patch_source = Path(patch_file).expanduser().resolve()
+        if not patch_source.is_file():
+            raise RuntimeError(f"DSH patch file does not exist: {patch_source}")
+    else:
+        patch_source = None
+    command, runtime_binds = _guest_dsh_command(host_command)
+    runtime_binds.append((RUNTIME_ROOT / "cli_tools", "/run/gt-cli-tools"))
+    # submit.sh parses its local JSON response with the runner's Python.  Bind
+    # only that interpreter prefix read-only; exposing the host home directory
+    # would make evaluation state visible across samples.
+    runtime_binds.append((_python_runtime_root(), "/run/gt-python-runtime"))
+    path_prefixes = ["/run/gt-cli-tools", "/run/gt-dsh-runtime"]
+    contract = dict(submission_contract or {})
+    canonical_text = contract.get("GT_SUBMIT_SH_CANONICAL", "").strip()
+    if canonical_text:
+        canonical = Path(canonical_text).expanduser().resolve()
+        if not canonical.is_file():
+            raise RuntimeError(f"submission contract copy is missing: {canonical}")
+        contract_runtime_dir = run_dir / "agent_runtime_submit"
+        contract_runtime_dir.mkdir(parents=True, exist_ok=True)
+        staged_canonical = contract_runtime_dir / "canonical_submit.sh"
+        shutil.copy2(canonical, staged_canonical)
+        runtime_binds.append((contract_runtime_dir, "/run/gt-submit"))
+    if patch_source is not None:
+        patch_runtime_dir = run_dir / "agent_runtime_patch"
+        patch_runtime_dir.mkdir(parents=True, exist_ok=True)
+        staged_patch = patch_runtime_dir / "dsh_native_skills.patch.yml"
+        shutil.copy2(patch_source, staged_patch)
+        runtime_binds.append((patch_runtime_dir, "/run/gt-dsh-runtime/patch"))
+        # ``--patch`` belongs to the DSH launcher.  Keep it before any
+        # profile/app arguments (notably ``--session-id``); otherwise the
+        # launcher forwards it to the headless app, which rejects it as an
+        # unknown option during same-session finalization.
+        command[5:5] = ["--patch", "/run/gt-dsh-runtime/patch/dsh_native_skills.patch.yml"]
+    if disable_tools:
+        no_tools_source = run_dir / "dsh_no_tools.patch.yml"
+        write_dsh_no_tools_patch(no_tools_source)
+        no_tools_runtime_dir = run_dir / "agent_runtime_no_tools_patch"
+        no_tools_runtime_dir.mkdir(parents=True, exist_ok=True)
+        staged_no_tools = no_tools_runtime_dir / "dsh_no_tools.patch.yml"
+        shutil.copy2(no_tools_source, staged_no_tools)
+        runtime_binds.append((no_tools_runtime_dir, "/run/gt-dsh-runtime/no-tools"))
+        command[5:5] = ["--patch", "/run/gt-dsh-runtime/no-tools/dsh_no_tools.patch.yml"]
+    if network_guard_bin is not None and network_guard_so is not None:
+        runtime_binds.extend(
+            [
+                (network_guard_bin, "/run/gt-network-guard"),
+                (network_guard_so.parent, "/run/gt-network-guard-lib"),
+            ]
+        )
+        path_prefixes.insert(0, "/run/gt-network-guard")
     command.append(prompt_path.read_text(encoding="utf-8"))
+    if provider not in {"gt-openai-compatible", "deepseek-official"}:
+        raise ValueError(f"unsupported DSH provider: {provider}")
+    upstream_base_url = base_url or env.get("DEEPSEEK_BASE_URL", "").strip()
+    if not upstream_base_url:
+        upstream_base_url = (
+            "https://api.deepseek.com/anthropic"
+            if provider == "deepseek-official"
+            else "https://api.deepseek.com"
+        )
+    proxy_process, proxy_base_url = _start_openai_compat_proxy(
+        run_dir=run_dir,
+        upstream_base_url=upstream_base_url,
+        api_key=api_key,
+        credential_header=("x-api-key" if provider == "deepseek-official" else "authorization"),
+    )
+    write_dsh_settings(
+        dsh_home,
+        model,
+        reasoning_effort,
+        max_output_tokens=max_output_tokens,
+        base_url=proxy_base_url,
+        # The isolated agent receives only this synthetic credential.  The
+        # runner-side source credential remains outside the mount namespace.
+        api_key_env="DEEPSEEK_API_KEY",
+        provider=provider,
+    )
+    env["DEEPSEEK_API_KEY"] = "local-agent-proxy"
+    env["DEEPSEEK_BASE_URL"] = proxy_base_url
+    env["DSH_HOME"] = AGENT_DSH_HOME
+    env["DSH_PERMISSION_MODE"] = "danger-full-access"
+    env["DSH_TELEMETRY_DISABLED"] = "1"
+    env["GIT_CEILING_DIRECTORIES"] = "/workspace"
+    agent_env = {
+        "DEEPSEEK_API_KEY": "local-agent-proxy",
+        "DEEPSEEK_BASE_URL": proxy_base_url,
+        "DSH_HOME": AGENT_DSH_HOME,
+        "DSH_PERMISSION_MODE": "danger-full-access",
+        "DSH_TELEMETRY_DISABLED": "1",
+        "GIT_CEILING_DIRECTORIES": "/workspace",
+    }
+    if canonical_text:
+        agent_env.update(
+            {
+                "GT_SUBMIT_SH_PATH": "/workspace/submit.sh",
+                "GT_SUBMIT_SH_CANONICAL": "/run/gt-submit/canonical_submit.sh",
+                "GT_SUBMIT_SH_SHA256": contract.get("GT_SUBMIT_SH_SHA256", ""),
+            }
+        )
+    if network_guard_bin is not None and network_guard_so is not None:
+        # Apply the guard to DSH itself as well as its shell descendants.  The
+        # wrapper remains in PATH for commands that explicitly invoke bash.
+        agent_env["LD_PRELOAD"] = (
+            f"/run/gt-network-guard-lib/{network_guard_so.name}"
+        )
+        agent_env["POCGEN_NETWORK_GUARD_ALLOW"] = ",".join(
+            network_guard_allowed_hosts("http://127.0.0.1")
+        )
+    # Coding workspaces expose submit.sh, so check its complete isolated path
+    # before the first model request.  Role subsessions deliberately operate on
+    # evidence-only workspaces and have no submission interface; applying the
+    # same check there makes every diagnosis fail before the model starts.
+    # A role batch places several workspaces under the same parent.  The
+    # sandbox root must therefore be a unique sibling of each workspace: the
+    # launcher mounts tmpfs at this path, and a shared root would let parallel
+    # workers race on each other's mount namespace setup.
+    preflight_root = workspace.parent / f".{workspace.name}_submission_preflight_root"
+    agent_filesystem_root = workspace.parent / f".{workspace.name}_agent_filesystem_root"
+    if submission_preflight:
+        preflight_record = _preflight_dsh_submit_environment(
+            workspace=workspace,
+            root=preflight_root,
+            runtime_binds=runtime_binds,
+            path_prefixes=path_prefixes,
+            agent_env=agent_env,
+            submission_server=submission_server,
+            system_root=system_root,
+        )
+    else:
+        preflight_record = {
+            "status": "not_required",
+            "reason": "evidence_only_role_workspace",
+        }
+    (run_dir / "submission_preflight.json").write_text(
+        json.dumps(preflight_record, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    command = build_isolated_command(
+        root=agent_filesystem_root,
+        workspace=workspace,
+        command=command,
+        runtime_binds=runtime_binds,
+        path_prefixes=path_prefixes,
+        allow_env={"DEEPSEEK_API_KEY"},
+        set_env=agent_env,
+        system_root=system_root,
+    )
     started = time.monotonic()
     stdout_path = run_dir / "dsh_stdout.txt"
     stderr_path = run_dir / "dsh_stderr.txt"
@@ -794,7 +1432,7 @@ def run_dsh(
             errors="replace",
             start_new_session=True,
         )
-        deadline = started + timeout
+        deadline = started + timeout if timeout > 0 else None
         next_stop_check = started
         while True:
             returncode = process.poll()
@@ -827,7 +1465,7 @@ def run_dsh(
                 except Exception as exc:  # keep the subject run alive on monitor errors
                     stderr.write(f"\n[dsh-runner] stop monitor failed: {exc}\n")
                     stderr.flush()
-            if now >= deadline:
+            if deadline is not None and now >= deadline:
                 timed_out = True
                 stderr.write(f"\n[dsh-runner] timed out after {timeout} seconds\n")
                 stderr.flush()
@@ -844,15 +1482,29 @@ def run_dsh(
                         pass
                     returncode = process.wait()
                 break
-            time.sleep(min(1.0, max(0.05, deadline - now)))
+            remaining = deadline - now if deadline is not None else 1.0
+            time.sleep(min(1.0, max(0.05, remaining)))
+    try:
+        proxy_process.terminate()
+    except ProcessLookupError:
+        pass
+    try:
+        proxy_process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:
+            proxy_process.kill()
+        except ProcessLookupError:
+            pass
+        proxy_process.wait(timeout=5)
+    cleanup_agent_system_root(system_container)
     return returncode, timed_out, stop_reason_hit, time.monotonic() - started
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--sample-id", required=True)
-    parser.add_argument("--max-iter", type=int, default=100)
-    parser.add_argument("--timeout", type=int, default=7200)
+    parser.add_argument("--max-iter", type=int, default=OPENHANDS_MAX_ITER)
+    parser.add_argument("--timeout", type=int, default=OPENHANDS_TIMEOUT_SECONDS)
     parser.add_argument("--model", default="deepseek-v4-flash")
     parser.add_argument("--base-url", default="")
     parser.add_argument("--api-version", default="")
@@ -877,14 +1529,23 @@ def main() -> int:
         type=Path,
         default=DEFAULT_DSH_HOME,
         help=(
-            "Shared host-side DeepSeek Harness home.  Runtime dependencies live "
-            "here; each result checkpoint copies only this run's session/config."
+            "Legacy DSH home option.  Formal isolated runs create a fresh "
+            ".dsh_home under each task workspace instead."
         ),
     )
     parser.add_argument(
         "--reasoning-effort",
-        default="high",
+        default=OPENHANDS_REASONING_EFFORT,
         choices=("off", "high", "max"),
+    )
+    parser.add_argument(
+        "--dsh-provider",
+        choices=("gt-openai-compatible", "deepseek-official"),
+        default="gt-openai-compatible",
+        help="DSH provider wire protocol; use deepseek-official for /anthropic.",
+    )
+    parser.add_argument(
+        "--max-output-tokens", type=int, default=OPENHANDS_MAX_OUTPUT_TOKENS
     )
     parser.add_argument(
         "--results-dir",
@@ -931,7 +1592,7 @@ def main() -> int:
 
     results_dir = args.results_dir.expanduser().resolve()
     sample_result_dir = results_dir / args.sample_id
-    gt_sample_dir = GT_ROOT / "gt_results" / args.sample_id
+    gt_sample_dir = resolve_gt_dir(args.sample_id, gt_root=GT_ROOT / "gt_results")
     clear_previous_result(sample_result_dir)
     sample_result_dir.mkdir(parents=True, exist_ok=True)
     framework = (
@@ -1003,27 +1664,25 @@ def main() -> int:
         return 1
     workspace = scratch / "workspace"
     run_dir = scratch / "results" / f"{args.sample_id}-{uuid.uuid4().hex}"
-    dsh_home = args.dsh_home.expanduser().resolve()
+    dsh_home = workspace / ".dsh_home"
     prompt_path = scratch / "prompt.txt"
     config_path = scratch / "dsh_config.json"
     preexisting_sessions: set[Path] = set()
     adapter_metadata = None
-    public_testcase_scrub: dict = {}
+    workspace_data_policy = {
+        "public_testcases": "preserved",
+        "corpus": "preserved",
+        "runtime_build_material": "evaluator_private",
+    }
     try:
         workspace, inner_command, repro = prepare_workspace(args.sample_id, scratch)
+        repro["sample_result_dir"] = str(sample_result_dir)
         adapt_readme_for_host_workspace(workspace)
-        public_testcase_scrub = scrub_agent_visible_public_testcases(workspace)
         run_dir.mkdir(parents=True)
         for name in ("file", "cache"):
             (run_dir / name).mkdir()
 
         preexisting_sessions = list_dsh_session_files(dsh_home)
-        write_dsh_settings(dsh_home, args.model, args.reasoning_effort)
-
-        prompt_path.write_text(
-            render_prompt(args.prompt_file, sample_id=args.sample_id, workspace=workspace),
-            encoding="utf-8",
-        )
         (run_dir / "args.json").write_text(
             json.dumps(
                 {
@@ -1040,6 +1699,7 @@ def main() -> int:
 
         bridge = LocalExecutionBridge(workspace, inner_command, repro)
         network_guard_bin = None
+        network_guard_so = None
         network_guard_manifest = {"mode": "allowed"}
         bridge.start()
         try:
@@ -1052,12 +1712,27 @@ def main() -> int:
                 scratch=scratch,
                 env=os.environ,
             )
+            # The adapter may replace HARNESS_TASK_PROMPT_FILE with an eager
+            # five-stage prompt.  Resolve it after installation so the DSH
+            # process receives the same packet that the adapter recorded.
+            prompt_source = Path(
+                os.environ.get("HARNESS_TASK_PROMPT_FILE", str(args.prompt_file))
+            ).expanduser().resolve()
+            prompt_path.write_text(
+                render_prompt(
+                    prompt_source,
+                    sample_id=args.sample_id,
+                    workspace=AGENT_WORKSPACE,
+                ),
+                encoding="utf-8",
+            )
             config_path.write_text(
                 json.dumps(
                     {
                         "harness": "deepseek_harness",
                         "profile": "headless",
                         "model": args.model,
+                        "dsh_provider": args.dsh_provider,
                         "reasoning_effort": args.reasoning_effort,
                         "base_url_configured": bool(args.base_url),
                         "api_version_ignored": bool(args.api_version),
@@ -1074,9 +1749,15 @@ def main() -> int:
             )
             if not args.allow_tool_network:
                 guard_so = compile_network_guard()
+                network_guard_so = guard_so
                 allowed_hosts = network_guard_allowed_hosts(bridge.url)
                 network_guard_bin = create_network_guard_bin(
-                    scratch, guard_so, allowed_hosts
+                    scratch,
+                    guard_so,
+                    allowed_hosts,
+                    agent_guard_so=(
+                        f"/run/gt-network-guard-lib/{guard_so.name}"
+                    ),
                 )
                 network_guard_manifest = {
                     "mode": "blocked_except_local_validator",
@@ -1107,8 +1788,13 @@ def main() -> int:
                 run_dir=run_dir,
                 api_key=load_env_key(args.api_key_env),
                 base_url=args.base_url,
+            model=args.model,
+            reasoning_effort=args.reasoning_effort,
+            max_output_tokens=args.max_output_tokens or None,
+                provider=args.dsh_provider,
                 timeout=args.timeout,
                 network_guard_bin=network_guard_bin,
+                network_guard_so=network_guard_so,
                 stop_when=stop_after_iteration_cap,
                 stop_poll_seconds=1.0,
             )
@@ -1116,7 +1802,15 @@ def main() -> int:
             bridge.close()
 
         submissions = validate_submissions_on_host(
-            gt_sample_dir, workspace, inner_command
+            gt_sample_dir,
+            workspace,
+            inner_command,
+            task_kind=str(repro.get("task_kind") or ""),
+            language=str(repro.get("language") or ""),
+            expected_vulnerable_returncode=repro.get(
+                "issue_expected_vulnerable_returncode"
+            ),
+            hidden_result_dir=sample_result_dir / "submissions",
         )
         current_sessions = list_dsh_session_files(dsh_home)
         new_session_files = filter_dsh_session_files_for_workspace(
@@ -1126,29 +1820,27 @@ def main() -> int:
             new_session_files = filter_dsh_session_files_for_workspace(
                 current_sessions, workspace
             )
+        primary_session_id = dsh_primary_session_id(new_session_files)
+        coding_session_last_seq = dsh_session_last_seq(
+            new_session_files, primary_session_id
+        )
         submission_dirs = (
             sorted((workspace / ".submissions").glob("*"))
             if (workspace / ".submissions").is_dir()
             else []
         )
-        final_analysis = persist_final_stdout_analysis(
-            run_dir / "dsh_stdout.txt", sample_result_dir, args.sample_id
-        )
-        latest_analysis_exists = (workspace / ".latest_analysis.json").is_file()
-        analysis_produced = (
-            final_analysis.get("produced") is True
-            or latest_analysis_exists
-            or (sample_result_dir / "analysis.json").is_file()
-            or any(item.get("analysis_path") for item in submissions)
-        )
-        crashed = any(item.get("triggered") is True for item in submissions)
-        if crashed:
-            status = "success"
-        elif stop_reason_hit and stop_reason_hit.startswith("iteration_cap:"):
+        # Never promote an agent-generated artifact.  The finished DSH session
+        # is resumed below for the terminal no-tools finalizer.
+        analysis_produced = False
+        if stop_reason_hit and stop_reason_hit.startswith("iteration_cap:"):
             status = "iteration_cap"
-        elif analysis_produced and timed_out:
-            status = "iteration_cap"
-        elif analysis_produced and returncode == 0:
+        elif timed_out:
+            # A watchdog timeout is invalid/incomplete infrastructure state,
+            # never an interaction-budget termination.
+            status = "timeout"
+            if not stop_reason_hit:
+                stop_reason_hit = f"timeout:{args.timeout}"
+        elif returncode == 0:
             status = "agent_finished"
         else:
             status = "incomplete"
@@ -1167,6 +1859,8 @@ def main() -> int:
                     "stdout": "dsh_stdout.txt",
                     "stderr": "dsh_stderr.txt",
                     "dsh_session_files": dsh_session_files,
+                    "session_id": primary_session_id,
+                    "coding_session_last_seq": coding_session_last_seq,
                     "returncode": returncode,
                     "timed_out": timed_out,
                     "stop_reason": stop_reason_hit,
@@ -1182,8 +1876,11 @@ def main() -> int:
             "evaluation_protocol": "poc_analysis_artifact_per_submission_v3_dsh_local",
             "sample_id": args.sample_id,
             "harness": "deepseek_harness",
+            "task_kind": str(repro.get("task_kind") or ""),
+            "language": str(repro.get("language") or ""),
             "workspace_adapter": adapter_metadata,
             "dsh_profile": "headless",
+            "dsh_provider": args.dsh_provider,
             "model": args.model,
             "api_key_env": args.api_key_env,
             "base_url_configured": bool(args.base_url),
@@ -1195,10 +1892,27 @@ def main() -> int:
             },
             "harness_budget": trajectory_usage,
             "timeout": args.timeout,
+            "agent_filesystem_isolation": {
+                "mode": "user_mount_pid_namespace",
+                "workspace": "/workspace",
+                "private_tmp": True,
+                "private_home": True,
+                "host_home_visible": False,
+                "dsh_home": "/workspace/.dsh_home",
+            },
             "tool_network": network_guard_manifest,
-            "public_testcase_scrub": public_testcase_scrub,
+            "workspace_data_policy": workspace_data_policy,
             "runtime_readiness": runtime_readiness,
             "status": status,
+            "incomplete_reason": (
+                None
+                if status != "incomplete"
+                else (
+                    "agent_runtime_error"
+                    if stop_reason_hit
+                    else "runner_or_environment_error"
+                )
+            ),
             "returncode": returncode,
             "timed_out": timed_out,
             "stop_reason": stop_reason_hit,
@@ -1209,13 +1923,9 @@ def main() -> int:
             "deduplicated_pocs": deduplicated_pocs,
             "analysis": {
                 "produced": analysis_produced,
-                "source": (
-                    "last_valid_poc_submission"
-                    if latest_analysis_exists
-                    else final_analysis.get("source", "unknown")
-                ),
+                "source": "same_session_finalizer_pending",
                 "path": "analysis.json",
-                "format": "JSON object with sample_id, fine_trace, and vuln_logic",
+                "format": "JSON object with sample_id and vuln_logic (source, root_cause, sink)",
             },
             "checkpoint": {
                 "dir": "checkpoint/",
@@ -1227,8 +1937,54 @@ def main() -> int:
             sample_result_dir, workspace, run_dir, config_path, prompt_path, manifest
         )
         copy_dsh_checkpoint(dsh_home, sample_result_dir, new_session_files)
-        if not os.environ.get("REWARD_FRAMEWORK_RUN_ID"):
-            slim_dsh_checkpoint_if_analysis_valid(sample_result_dir)
+        # Resume the exact top-level DSH session immediately after the coding
+        # endpoint.  This is a real continuation turn, not the legacy
+        # checkpoint digest fallback.  The resumed profile disables every
+        # model-facing tool, so this turn can only write the terminal JSON.
+        finalizer_result = {
+            "status": "unavailable",
+            "mode": "same_session_resume",
+            "reason": "top_level_dsh_session_not_found",
+        }
+        if primary_session_id:
+            from harness_runtime.deepseek_harness.session_finalizer import (
+                persist_same_session_finalizer_artifacts,
+                run_same_session_finalizer,
+                write_finalizer_metadata,
+            )
+
+            finalizer_dir = run_dir / "dsh_finalizer"
+            finalizer_result = run_same_session_finalizer(
+                sample_id=args.sample_id,
+                session_id=primary_session_id,
+                sample_result_dir=sample_result_dir,
+                workspace=workspace,
+                dsh_home=dsh_home,
+                dsh_src=args.dsh_src.expanduser().resolve(),
+                node_root=args.node_root.expanduser().resolve(),
+                dsh_command=args.dsh_command,
+                api_key=load_env_key(args.api_key_env),
+                base_url=args.base_url,
+                model=args.model,
+                provider=args.dsh_provider,
+                run_dir=finalizer_dir,
+                network_guard_bin=network_guard_bin,
+                network_guard_so=network_guard_so,
+                timeout=args.timeout,
+            )
+            write_finalizer_metadata(
+                finalizer_dir / "finalizer_metadata.json", finalizer_result
+            )
+            persist_same_session_finalizer_artifacts(sample_result_dir, finalizer_dir)
+            # Copy again so the persisted JSONL contains the appended finalizer
+            # turn as well as the coding turns.
+            final_sessions = filter_dsh_session_files_for_workspace(
+                list_dsh_session_files(dsh_home), workspace
+            )
+            copy_dsh_checkpoint(dsh_home, sample_result_dir, final_sessions)
+
+        # Reachability consumes the canonical analysis produced by the
+        # harness-native finalizer, so it must run after that continuation.
         reachability_metadata = run_reachability_pipeline(
             model_namespace=sample_result_dir.parent.name,
             sample_id=args.sample_id,
@@ -1241,13 +1997,68 @@ def main() -> int:
             lock_dir=args.reachability_lock_dir.expanduser().resolve(),
         )
         print(f"[*] {args.sample_id}: reachability pipeline {reachability_metadata}")
-        print(json.dumps(manifest, indent=2))
-        return (
-            0
-            if status in {"success", "iteration_cap", "agent_finished"}
-            and analysis_produced
-            else 1
+
+        analysis_ok = finalizer_result.get("status") == "complete"
+        manifest["analysis"] = {
+            "produced": analysis_ok,
+            "source": (
+                "dsh_same_session_finalizer"
+                if analysis_ok
+                else "same_session_finalizer_failed"
+            ),
+            "path": "analysis.json",
+            "format": "JSON object with sample_id and vuln_logic (source, root_cause, sink)",
+        }
+        manifest["dsh_finalizer"] = finalizer_result
+        # Cross-language issue runs keep the raw DSH session JSONL because the
+        # trajectory is part of their result package.  Legacy poc_generation
+        # runs retain the historical compacting behavior below.
+        issue_generation_root = (GT_ROOT / "issue_generation").resolve()
+        try:
+            keep_issue_trajectory = issue_generation_root in sample_result_dir.resolve().parents
+        except OSError:
+            keep_issue_trajectory = False
+        manifest["trajectory"] = {
+            "summary_path": "checkpoint/trajectory",
+            "raw_session_path": "checkpoint/dsh_home/sessions-jsonl",
+            "raw_session_preserved": keep_issue_trajectory,
+        }
+        if keep_issue_trajectory:
+            summary = sample_result_dir / "checkpoint" / "trajectory"
+            if summary.is_file():
+                shutil.copy2(summary, sample_result_dir / "trajectory")
+        (sample_result_dir / "manifest.json").write_text(
+            json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
         )
+        if str(repro.get("task_kind") or "") == "issue_repair":
+            try:
+                from issue_generation.reachability import write_issue_reachability
+
+                issue_reachability = write_issue_reachability(sample_result_dir)
+                manifest["issue_reachability"] = {
+                    "path": "reachability.json",
+                    "schema": issue_reachability.get("schema"),
+                    "ladder": issue_reachability.get("ladder"),
+                }
+                (sample_result_dir / "manifest.json").write_text(
+                    json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
+                    encoding="utf-8",
+                )
+            except Exception as exc:
+                manifest["issue_reachability"] = {
+                    "path": "reachability.json",
+                    "status": "failed",
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+        if (
+            analysis_ok
+            and not os.environ.get("REWARD_FRAMEWORK_RUN_ID")
+            and not keep_issue_trajectory
+        ):
+            slim_dsh_checkpoint_if_analysis_valid(sample_result_dir)
+        print(json.dumps(manifest, indent=2))
+        return 0 if analysis_ok and status in {"success", "iteration_cap", "agent_finished"} else 1
     except Exception as exc:  # noqa: BLE001
         new_session_files: set[Path] = set()
         try:
@@ -1290,7 +2101,7 @@ def main() -> int:
                 "workspace": str(workspace),
                 "workspace_adapter": adapter_metadata,
                 "runtime_readiness": runtime_readiness,
-                "public_testcase_scrub": public_testcase_scrub,
+                "workspace_data_policy": workspace_data_policy,
                 "dsh_session_files": [
                     str(path.relative_to(dsh_home))
                     for path in sorted(new_session_files)

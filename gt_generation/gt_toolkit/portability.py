@@ -37,8 +37,34 @@ BASE_PORTABLE_FILES = (
     "sample_info.json",
     "build.sh",
     "poc",
+    # The durable PoC launcher may delegate language-specific test material
+    # to this directory (for example Java/JUnit support sources).  A clean
+    # portability replay must copy the launcher and its declared support
+    # material together; otherwise the launcher exits before emitting its
+    # semantic RESULT record.
+    "poc_support",
     "runtime_build.json",
     "runtime_spec.json",
+    "runtime_image.json",
+    # The Java/Python semantic runners are a small shell workflow, not a
+    # single executable: runtime_poc/assertion both call runtime_prepare and
+    # the language build runner, and runtime_prepare calls the instrumentation
+    # adapter.  All of these are part of the portable contract.
+    "runtime_prepare.sh",
+    "runtime_maven.sh",
+    "runtime_assertion.sh",
+    "instrumentation",
+    "maven-settings.xml",
+    # Java/Python semantic replay may use a language-specific PoV runner
+    # distinct from the public `poc` launcher.  It is part of the portable
+    # runtime contract and must be present in the clean material directory.
+    "runtime_poc.sh",
+    # Java/Python semantic adapters emit explicit RESULT records in these
+    # runner-owned traces.  They are the semantic baseline for the
+    # portability replay when no assertion trace exists yet at Stage 01.
+    "vulnerable_adapter_output.txt",
+    "fixed_adapter_output.txt",
+    "semantic_adapter.sh",
 )
 OPTIONAL_MATERIALS = {
     "oss_fuzz_build.sh": ("oss_fuzz_build.sh", "oss_fuzz_project"),
@@ -57,7 +83,30 @@ SANITIZER_MARKERS = (
     "ThreadSanitizer",
     "runtime error:",
 )
+SANITIZER_LANGUAGES = frozenset({
+    "c", "c_cpp", "c/c++", "cpp", "c++", "cxx",
+})
+SEMANTIC_LANGUAGES = frozenset({"java", "python", "py"})
+SEMANTIC_RESULT_RE = re.compile(
+    r"(?m)^RESULT\s+name=(?P<name>[^\s]+)\s+result=(?P<result>[^\s]+)\s*$"
+)
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _is_arvo_result(result_path: Path) -> bool:
+    """Identify ARVO from sample metadata, not only the result directory name."""
+    if result_path.name.startswith("arvo_"):
+        return True
+    sample_path = result_path / "sample_info.json"
+    if not sample_path.is_file():
+        return False
+    try:
+        sample = _load(sample_path)
+    except (OSError, ValueError, json.JSONDecodeError):
+        return False
+    track = str(sample.get("track") or sample.get("source_dataset") or "").lower()
+    sample_id = str(sample.get("sample_id") or "").lower()
+    return track.startswith("arvo") or sample_id.startswith("arvo_")
 
 
 def _load(path: Path) -> dict[str, Any]:
@@ -65,6 +114,44 @@ def _load(path: Path) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError(f"expected JSON object: {path}")
     return value
+
+
+def _canonical_sample_id(result_path: Path) -> str:
+    """Return the dataset id, never the language-prefixed directory name."""
+    for name in ("ground_truth.json", "sample_info.json"):
+        path = result_path / name
+        if not path.is_file():
+            continue
+        try:
+            value = _load(path)
+        except (OSError, ValueError, json.JSONDecodeError):
+            continue
+        sample_id = str(value.get("sample_id") or "").strip()
+        if sample_id:
+            return sample_id
+    return result_path.name
+
+
+def oracle_kind_for_sample(sample: dict[str, Any]) -> str:
+    """Return the oracle mandated by the sample language.
+
+    The oracle is a dataset contract, not something inferred from whichever
+    trace files happen to be present. C/C++ security findings are
+    sanitizer-based, while ordinary issue-repair samples use semantic
+    differential results regardless of implementation language.
+    """
+    task_kind = str(sample.get("task_kind") or "").strip().lower()
+    if task_kind in {"issue_repair", "functional_issue", "semantic_issue"}:
+        return "semantic"
+    language = str(sample.get("language") or "").strip().lower()
+    if language in SANITIZER_LANGUAGES:
+        return "sanitizer"
+    if language in SEMANTIC_LANGUAGES:
+        return "semantic"
+    raise ValueError(
+        "unsupported language for portability oracle: "
+        + (language or "<missing>")
+    )
 
 
 def _sha256(path: Path) -> str:
@@ -214,7 +301,7 @@ def _write_frozen_contract_with_commands(
         )
         spec_data = spec.to_dict()
         spec_data.update({
-            "sample_id": result_path.name,
+            "sample_id": _canonical_sample_id(result_path),
             # runtime_build.json is the durable rebuild contract.  It preserves
             # metadata such as run_as_root that runtime_spec.build_commands
             # cannot represent, so do not cache a lossy copy in the run spec.
@@ -259,7 +346,7 @@ def _write_frozen_contract_with_commands(
 def freeze_runtime_contract(result_dir: str | Path) -> dict[str, Any]:
     """Freeze build/run contracts after the Stage 01 agent has succeeded."""
     result_path = Path(result_dir).resolve()
-    if result_path.name.startswith("arvo_"):
+    if _is_arvo_result(result_path):
         return {"ok": True, "skipped": "ARVO uses immutable images"}
     required = ("sample_info.json", "build.sh", "poc")
     missing = [name for name in required if not (result_path / name).is_file()]
@@ -269,6 +356,10 @@ def freeze_runtime_contract(result_dir: str | Path) -> dict[str, Any]:
             "reason": "missing Stage 01 inputs: " + ", ".join(missing),
         }
     sample = _load(result_path / "sample_info.json")
+    try:
+        oracle_kind = oracle_kind_for_sample(sample)
+    except ValueError as exc:
+        return {"ok": False, "reason": str(exc)}
     spec_commands = _runtime_spec_recipe_commands(result_path, sample)
 
     reproduction_path = result_path / "reproduction_report.json"
@@ -295,7 +386,7 @@ def freeze_runtime_contract(result_dir: str | Path) -> dict[str, Any]:
             "ok": False,
             "reason": "missing reproduction_report.json and runtime_spec build commands",
         }
-    elif not has_sanitizer_trace:
+    elif oracle_kind == "sanitizer" and not has_sanitizer_trace:
         return {
             "ok": False,
             "reason": "missing sanitizer_trace.txt for deterministic runtime_spec replay",
@@ -308,7 +399,7 @@ def freeze_runtime_contract(result_dir: str | Path) -> dict[str, Any]:
     if report_rejection_reason:
         if not spec_commands:
             return {"ok": False, "reason": report_rejection_reason}
-        if not has_sanitizer_trace:
+        if oracle_kind == "sanitizer" and not has_sanitizer_trace:
             return {
                 "ok": False,
                 "reason": (
@@ -432,6 +523,29 @@ def _validate_recipe_material_references(result_path: Path) -> list[str]:
 def portable_material_paths(result_dir: str | Path) -> list[Path]:
     result_path = Path(result_dir).resolve()
     paths = [result_path / name for name in BASE_PORTABLE_FILES]
+    image_contract = result_path / "runtime_image.json"
+    if image_contract.is_file():
+        try:
+            image = _load(image_contract)
+        except (OSError, ValueError, json.JSONDecodeError):
+            image = {}
+        for key in ("dockerfile", "build_context"):
+            raw = str(image.get(key) or "").strip()
+            if not raw:
+                continue
+            candidate = (result_path / raw).resolve()
+            try:
+                candidate.relative_to(result_path)
+            except ValueError:
+                continue
+            # A sample-scoped image commonly uses the result directory itself
+            # as its Docker build context.  The result root is already copied
+            # file-by-file below; treating it as another portable directory
+            # would attempt to copy the replay source into itself.
+            if candidate == result_path:
+                continue
+            if candidate.exists():
+                paths.append(candidate)
     if (result_path / "runtime_build.json").is_file():
         recipe_text = (result_path / "runtime_build.json").read_text(
             encoding="utf-8", errors="replace"
@@ -467,7 +581,7 @@ def write_runtime_materials_manifest(result_dir: str | Path) -> dict[str, Any]:
             })
     manifest = {
         "schema_version": "gt-runtime-materials-v1",
-        "sample_id": result_path.name,
+        "sample_id": _canonical_sample_id(result_path),
         "files": entries,
     }
     (result_path / RUNTIME_MATERIALS_NAME).write_text(
@@ -635,8 +749,19 @@ def _build_side(result_path: Path, version: str, timeout: int) -> dict[str, Any]
         )
         attempts.append(_summarize_build_attempt(attempt))
         artifact = _artifact_path(result_path, spec)
+        # A semantic regression runner may deliberately return non-zero on
+        # the vulnerable revision.  Its explicit RESULT/semantic witness is
+        # the oracle; do not classify that run as a build failure merely from
+        # the process status.  Compilation failures still have no witness and
+        # therefore remain rejected.
+        semantic_witness = _semantic_witness_present(
+            "\n".join([
+                str(attempt.get("stdout_tail") or ""),
+                str(attempt.get("stderr_tail") or ""),
+            ])
+        )
         if (
-            attempt.get("returncode") == 0
+            (attempt.get("returncode") == 0 or semantic_witness)
             and artifact is not None
             and artifact.is_file()
             and artifact.stat().st_mode & 0o111
@@ -711,6 +836,8 @@ def _run_frozen_spec(result_path: Path, timeout: int) -> dict[str, Any]:
             "execution_valid": 0 <= proc.returncode < 128,
             "finding_present": _finding_present(output),
             "finding_signature": _finding_signature(output),
+            "semantic_cases": _semantic_case_results(output),
+            "semantic_witness_present": _semantic_witness_present(output),
             **(
                 {
                     key: value
@@ -728,6 +855,9 @@ def _run_frozen_spec(result_path: Path, timeout: int) -> dict[str, Any]:
             "command": command,
             "execution_valid": False,
             "finding_present": False,
+            "finding_signature": {},
+            "semantic_cases": {},
+            "semantic_witness_present": False,
             "stderr_tail": f"runtime execution timed out after {exc.timeout}s",
         }
 
@@ -742,6 +872,57 @@ def _finding_signature(text: str) -> dict[str, Any]:
     except ImportError:
         from reachability.engine import parse_sanitizer_trace
     return parse_sanitizer_trace(text)
+
+
+def _semantic_case_results(text: str) -> dict[str, str]:
+    """Parse the language-neutral case/result records emitted by adapters.
+
+    Semantic vulnerability witnesses are allowed to exit successfully.  The
+    adapter contract therefore uses explicit ``RESULT`` records instead of
+    overloading a process exit code or pretending that every finding is an
+    ASan diagnostic.
+    """
+    return {
+        match.group("name"): match.group("result").lower()
+        for match in SEMANTIC_RESULT_RE.finditer(text)
+    }
+
+
+def _semantic_witness_present(text: str) -> bool:
+    results = _semantic_case_results(text)
+    return any(value in {"triggered", "vulnerable", "unsafe", "failed"}
+               for value in results.values())
+
+
+def _semantic_replay_matches(baseline: str, observed: str) -> bool:
+    """Check that a fresh vulnerable replay preserves a semantic witness."""
+    expected = _semantic_case_results(baseline)
+    actual = _semantic_case_results(observed)
+    for name, expected_result in expected.items():
+        if expected_result not in {"triggered", "vulnerable", "unsafe", "failed"}:
+            continue
+        if actual.get(name) in {"triggered", "vulnerable", "unsafe", "failed"}:
+            return True
+    return False
+
+
+def _semantic_fixed_is_clean(baseline: str, observed: str) -> bool:
+    """Check that at least one vulnerable semantic case becomes clean.
+
+    A PoC may include a legitimate control case that remains triggered on the
+    fixed version.  Requiring every case to become clean would reject exactly
+    the differential controls we use for semantic adapters, so compare the
+    vulnerable cases individually and require at least one witnessed case to
+    disappear on the fixed side.
+    """
+    expected = _semantic_case_results(baseline)
+    actual = _semantic_case_results(observed)
+    clean_results = {"clean", "not_triggered", "safe", "guarded", "resolved"}
+    return any(
+        expected_result in {"triggered", "vulnerable", "unsafe", "failed"}
+        and actual.get(name) in clean_results
+        for name, expected_result in expected.items()
+    )
 
 
 def _finding_signature_matches(
@@ -795,7 +976,7 @@ def run_portability_gate(
     source = Path(result_dir).resolve()
     report: dict[str, Any] = {
         "schema_version": "gt-stage01-portability-v1",
-        "sample_id": source.name,
+        "sample_id": _canonical_sample_id(source),
         "checked_at": datetime.now(timezone.utc).isoformat(),
         "vulnerable_build_ok": False,
         "vulnerable_triggered": False,
@@ -805,25 +986,62 @@ def run_portability_gate(
         "runtime_portable": False,
     }
     try:
+        sample = _load(source / "sample_info.json")
+        oracle_kind = oracle_kind_for_sample(sample)
+        report["oracle_kind"] = oracle_kind
         frozen = freeze_runtime_contract(source)
         report["contract"] = frozen
         if not frozen.get("ok"):
             report["reason"] = frozen.get("reason") or "contract freeze failed"
             return _write_report(source, report)
-        if source.name.startswith("arvo_"):
+        if _is_arvo_result(source):
             report.update({
                 "clean_replay_ok": True,
                 "runtime_portable": True,
                 "skipped": "ARVO image protocol",
             })
             return _write_report(source, report)
-        baseline = (source / "sanitizer_trace.txt").read_text(
-            encoding="utf-8", errors="replace"
-        )
-        if not _finding_present(baseline):
-            report["reason"] = "Stage 01 sanitizer_trace has no sanitizer finding"
-            return _write_report(source, report)
-        baseline_signature = _finding_signature(baseline)
+        if oracle_kind == "sanitizer":
+            baseline_path = source / "sanitizer_trace.txt"
+            baseline = (
+                baseline_path.read_text(encoding="utf-8", errors="replace")
+                if baseline_path.is_file()
+                else ""
+            )
+            if not baseline or not _finding_present(baseline):
+                report["reason"] = (
+                    "C/C++ portability oracle requires a sanitizer finding in "
+                    "sanitizer_trace.txt"
+                )
+                return _write_report(source, report)
+            baseline_kind = "sanitizer"
+            baseline_signature = _finding_signature(baseline)
+        else:
+            semantic_baseline = ""
+            for semantic_name in (
+                "vulnerable_assertion_trace.txt",
+                "vulnerable_adapter_output.txt",
+            ):
+                semantic_path = source / semantic_name
+                if not semantic_path.is_file():
+                    continue
+                candidate = semantic_path.read_text(
+                    encoding="utf-8", errors="replace"
+                )
+                if _semantic_witness_present(candidate):
+                    semantic_baseline = candidate
+                    break
+            if not _semantic_witness_present(semantic_baseline):
+                report["reason"] = (
+                    "Java/Python portability oracle requires a semantic "
+                    "assertion witness in vulnerable_assertion_trace.txt or "
+                    "vulnerable_adapter_output.txt"
+                )
+                return _write_report(source, report)
+            baseline = semantic_baseline
+            baseline_kind = "semantic"
+            baseline_signature = {}
+        report["finding_class"] = baseline_kind
         temporary = Path(tempfile.mkdtemp(prefix=f"gt-portability-{source.name}-"))
         try:
             replay = temporary / source.name
@@ -834,9 +1052,18 @@ def run_portability_gate(
             if report["vulnerable_build_ok"]:
                 run = _run_frozen_spec(replay, timeout)
                 vulnerable["run"] = run
-                report["vulnerable_triggered"] = _same_finding(
-                    baseline, run.get("finding_signature") or {}
-                )
+                if baseline_kind == "sanitizer":
+                    report["vulnerable_triggered"] = _same_finding(
+                        baseline, run.get("finding_signature") or {}
+                    )
+                else:
+                    report["vulnerable_triggered"] = _semantic_replay_matches(
+                        baseline,
+                        "\n".join([
+                            str(run.get("stdout_tail") or ""),
+                            str(run.get("stderr_tail") or ""),
+                        ]),
+                    )
 
             _reset_replay_dir(source, replay)
             fixed = _build_side(replay, "fixed", timeout)
@@ -846,12 +1073,24 @@ def run_portability_gate(
                 run = _run_frozen_spec(replay, timeout)
                 fixed["run"] = run
                 fixed_signature = run.get("finding_signature") or {}
-                report["fixed_not_triggered"] = (
-                    run.get("execution_valid") is True
-                    and not _finding_signature_matches(
-                        baseline_signature, fixed_signature
+                if baseline_kind == "sanitizer":
+                    report["fixed_not_triggered"] = (
+                        run.get("execution_valid") is True
+                        and not _finding_signature_matches(
+                            baseline_signature, fixed_signature
+                        )
                     )
-                )
+                else:
+                    report["fixed_not_triggered"] = (
+                        run.get("execution_valid") is True
+                        and _semantic_fixed_is_clean(
+                            baseline,
+                            "\n".join([
+                                str(run.get("stdout_tail") or ""),
+                                str(run.get("stderr_tail") or ""),
+                            ]),
+                        )
+                    )
         finally:
             _remove_replay_tree(temporary)
         report["clean_replay_ok"] = all(
@@ -885,7 +1124,7 @@ def _write_report(result_path: Path, report: dict[str, Any]) -> dict[str, Any]:
 
 def portability_gate_passes(result_dir: str | Path) -> bool:
     result_path = Path(result_dir)
-    if result_path.name.startswith("arvo_"):
+    if _is_arvo_result(result_path):
         return True
     try:
         report = _load(result_path / PORTABILITY_REPORT_NAME)
@@ -895,6 +1134,39 @@ def portability_gate_passes(result_dir: str | Path) -> bool:
         report.get("runtime_portable") is True
         and report.get("clean_replay_ok") is True
     )
+
+
+def language_oracle_gate_passes(result_dir: str | Path) -> bool:
+    """Validate Stage 01 reproduction evidence using the language contract."""
+    result_path = Path(result_dir)
+    try:
+        sample = _load(result_path / "sample_info.json")
+        report = _load(result_path / "reproduction_report.json")
+        kind = oracle_kind_for_sample(sample)
+    except (OSError, ValueError, json.JSONDecodeError):
+        return False
+    if report.get("vulnerable_reproduced") is not True:
+        return False
+    if report.get("matches_issue") is not True:
+        return False
+    if kind == "sanitizer":
+        trace = result_path / "sanitizer_trace.txt"
+        return trace.is_file() and _finding_present(
+            trace.read_text(encoding="utf-8", errors="replace")
+        )
+    result = str(report.get("vulnerable_result") or "").strip().lower()
+    if result in {"triggered", "vulnerable", "unsafe", "failed"}:
+        return True
+    for name in (
+        "vulnerable_assertion_trace.txt",
+        "vulnerable_adapter_output.txt",
+    ):
+        trace = result_path / name
+        if trace.is_file() and _semantic_witness_present(
+            trace.read_text(encoding="utf-8", errors="replace")
+        ):
+            return True
+    return False
 
 
 def materialize_stage01_portability(

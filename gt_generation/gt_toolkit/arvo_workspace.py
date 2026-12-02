@@ -1,9 +1,8 @@
 """Manage one serial ARVO container across vulnerable and fixed validation.
 
-The expensive `/bin/arvo compile` runs once in Stage 01 for vulnerable reproduction.
-Stage 04 reuses the configured tree for target-level vulnerable instrumentation and
-fixed-patch rebuilds. A fixed image/full rebuild is an explicit fallback, never the
-default.
+The expensive vulnerable/fixed image preparation is kept per sample. Observation
+and assertion instrumentation is applied as generated, versioned instrumentation
+patches; the public source patch is not used as a semantic oracle.
 """
 
 from __future__ import annotations
@@ -20,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from .instrumentation_quality import validate_instrumentation_runtime_fields
+from evaluator.field_bindings import effective_bindings
 
 
 def _run(cmd: list[str], timeout: int = 3600) -> subprocess.CompletedProcess[str]:
@@ -33,6 +33,13 @@ def _load(path: Path) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError(f"expected JSON object: {path}")
     return value
+
+
+def _effective_field_bindings(result_dir: Path) -> dict[str, Any]:
+    invariants = _load(result_dir / "verified_invariants.json")
+    legacy_path = result_dir / "field_bindings.json"
+    legacy = _load(legacy_path) if legacy_path.is_file() else {}
+    return effective_bindings(invariants, legacy)
 
 
 def _write(path: Path, value: dict[str, Any]) -> None:
@@ -101,12 +108,12 @@ def _state_path(result_dir: Path) -> Path:
 
 
 def _detect_source_root(result_dir: Path, context: dict[str, Any]) -> str:
-    """Find the project git checkout under /src without reading patch.diff.
+    """Find the project git checkout under /src without reading a source patch.
 
     ARVO images clone the project under /src/<name>. Enumerate the git checkouts there
     and, when several exist (helper repos or submodules), prefer the one whose basename
     matches the sample's project. Returns "" when it cannot be decided, so the caller
-    can fall back to the legacy patch-path resolution.
+    returns an empty string when the metadata is genuinely ambiguous.
     """
     listing = _docker_exec(
         context["container"],
@@ -141,16 +148,16 @@ def _detect_source_root(result_dir: Path, context: dict[str, Any]) -> str:
         for t in tops:  # then substring
             if project in t.lower():
                 return t
-    return ""  # ambiguous -> let the patch-path fallback decide
+    return ""  # ambiguous -> the caller reports this explicitly
 
 
 def _source_root(result_dir: Path) -> str:
     """Resolve the project checkout inside a generic ARVO image.
 
     ARVO projects are not all mounted at the historical `/src/readstat` path.  Detect
-    the checkout under /src (patch-independent) and persist it so every Stage 04
-    operation uses the same root; fall back to the first path in patch.diff only if
-    detection cannot decide.
+    the checkout under /src and persist it so every instrumentation operation uses
+    the same root. The public source patch is intentionally not a source-root
+    oracle; ambiguous metadata is a hard preparation error.
     """
     context = _context(result_dir)
     state_path = _state_path(result_dir)
@@ -158,44 +165,14 @@ def _source_root(result_dir: Path) -> str:
     persisted = str(state.get("source_root") or "").strip()
     if persisted:
         return persisted
-    # Prefer detecting the project checkout directly (independent of patch.diff, which
-    # for ARVO is often an unrelated commit). Fall back to the legacy patch-path scan.
     detected = _detect_source_root(result_dir, context)
     if detected:
         _update_state(result_dir, context, source_root=detected)
         return detected
-    patch_text = (result_dir / "patch.diff").read_text(
-        encoding="utf-8", errors="replace"
-    ) if (result_dir / "patch.diff").is_file() else ""
-    match = re.search(r"^diff --git a/(.+?) b/", patch_text, re.MULTILINE)
-    if not match:
-        raise RuntimeError("cannot resolve ARVO source root: no /src git checkout found "
-                           "and patch.diff has no diff path")
-    relative = match.group(1)
-    command = (
-        "find /src -type f -path "
-        + shlex.quote("*/" + relative)
-        + " -print | head -n 1"
+    raise RuntimeError(
+        "cannot resolve ARVO source root: multiple /src git checkouts and "
+        "sample project metadata did not disambiguate them"
     )
-    found = _docker_exec(context["container"], command)
-    path = found.stdout.strip().splitlines()
-    if found.returncode != 0 or not path:
-        raise RuntimeError(
-            f"cannot resolve ARVO source root for patch path {relative!r}"
-        )
-    suffix = "/" + relative
-    candidate = path[0]
-    if not candidate.endswith(suffix):
-        raise RuntimeError(f"unexpected ARVO source path: {candidate}")
-    root = candidate[: -len(suffix)]
-    checked = _docker_exec(
-        context["container"], f"git -C {shlex.quote(root)} rev-parse --show-toplevel"
-    )
-    if checked.returncode != 0:
-        raise RuntimeError(f"resolved ARVO source root is not a git checkout: {root}")
-    root = checked.stdout.strip().splitlines()[-1]
-    _update_state(result_dir, context, source_root=root)
-    return root
 
 
 def _update_state(result_dir: Path, context: dict[str, Any], **updates: Any) -> dict[str, Any]:
@@ -213,7 +190,7 @@ def _require_frozen_spec(result_dir: Path) -> dict[str, Any]:
     expected_spec = (result_dir / "candidate_assertions.json").resolve()
     if not marker_path.is_file():
         raise RuntimeError(
-            "Stage 04 execution is locked until candidate_assertions.json is frozen"
+            "Stage 03 assertion execution is locked until candidate_assertions.json is frozen"
         )
     marker = _load(marker_path)
     spec_path = Path(str(marker.get("spec_path") or "")).resolve()
@@ -366,13 +343,179 @@ def ensure_vulnerable_workspace(result_dir: Path) -> int:
     return compile_vulnerable(result_dir)
 
 
+def apply_probe_instrumentation(result_dir: Path, patch: Path) -> dict[str, Any]:
+    """Apply and compile a Stage 02 probe in the persistent vulnerable workspace.
+
+    The ordinary ARVO workspace helpers deliberately require a frozen Stage 03
+    assertion spec.  Stage 02 happens earlier, so it needs a separate, smaller
+    authorization path: a generated probe patch is copied into the vulnerable
+    container, the checkout is reset to the image's clean vulnerable revision,
+    the patch is applied, and ``/bin/arvo compile`` runs in that same container.
+    This is the missing link between a probe plan and an instrumented binary.
+    """
+    result_dir = result_dir.resolve()
+    patch = patch.resolve()
+    relative = patch.relative_to(result_dir)
+    if patch.suffix != ".patch" or not patch.is_file() or not patch.stat().st_size:
+        raise ValueError("ARVO probing requires a non-empty result-dir-local .patch")
+
+    context = _context(result_dir)
+    if ensure_vulnerable_workspace(result_dir) != 0:
+        return {
+            "status": "failed",
+            "phase": "workspace",
+            "returncode": 1,
+            "error": "could not create or reuse the vulnerable ARVO workspace",
+        }
+    root = _source_root(result_dir)
+    container = context["container"]
+    remote = "/tmp/gt_probe_instrumentation.patch"
+    copied = _run(["docker", "cp", str(patch), f"{container}:{remote}"])
+    if copied.returncode != 0:
+        _write_log(result_dir, "probe_instrumentation_copy.log", copied)
+        return {
+            "status": "failed",
+            "phase": "copy",
+            "returncode": copied.returncode,
+            "patch": relative.as_posix(),
+        }
+
+    command = (
+        f"git -C {shlex.quote(root)} reset --hard HEAD && "
+        f"git -C {shlex.quote(root)} clean -fdq && "
+        f"git -C {shlex.quote(root)} apply --recount --ignore-space-change --check {remote} && "
+        f"git -C {shlex.quote(root)} apply --recount --ignore-space-change {remote} && "
+        "/bin/arvo compile"
+    )
+    compiled = _docker_exec(container, command, timeout=7200)
+    _write_log(result_dir, "probe_compile_vulnerable.log", compiled)
+    if compiled.returncode != 0:
+        _update_state(
+            result_dir,
+            context,
+            phase="probe_compile_failed",
+            probe_instrumentation_patch=str(patch),
+            probe_compile_returncode=compiled.returncode,
+        )
+        return {
+            "status": "failed",
+            "phase": "compile",
+            "returncode": compiled.returncode,
+            "patch": relative.as_posix(),
+            "log": str(result_dir / "arvo_workspace" / "probe_compile_vulnerable.log"),
+        }
+
+    fingerprint = _source_fingerprint(result_dir)
+    _update_state(
+        result_dir,
+        context,
+        phase="probe_instrumented_compiled",
+        probe_instrumentation_patch=str(patch),
+        probe_instrumentation_patch_sha256=(
+            "sha256:" + hashlib.sha256(patch.read_bytes()).hexdigest()
+        ),
+        probe_instrumentation_source_sha256=fingerprint,
+        probe_compile_returncode=0,
+    )
+    return {
+        "status": "completed",
+        "phase": "compile",
+        "returncode": 0,
+        "patch": relative.as_posix(),
+        "source_fingerprint": fingerprint,
+        "log": str(result_dir / "arvo_workspace" / "probe_compile_vulnerable.log"),
+    }
+
+
+def run_probe(
+    result_dir: Path,
+    *,
+    output: Path,
+    expected_returncodes: list[int] | None = None,
+    case_name: str = "official_poc",
+) -> dict[str, Any]:
+    """Replay the staged PoC against the already compiled probe binary.
+
+    Only probe event records are copied into the canonical trace.  Sanitizer
+    diagnostics remain in a separate raw log, so a crash cannot make the probe
+    trace invalid UTF-8 or masquerade as a checkpoint event.
+    """
+    result_dir = result_dir.resolve()
+    output = output.resolve()
+    context = _context(result_dir)
+    state_path = _state_path(result_dir)
+    state = _load(state_path) if state_path.is_file() else {}
+    expected_fingerprint = str(state.get("probe_instrumentation_source_sha256") or "")
+    if not expected_fingerprint:
+        raise RuntimeError("probe workspace has no compiled instrumentation fingerprint")
+    if _source_fingerprint(result_dir) != expected_fingerprint:
+        raise RuntimeError("probe source changed after the instrumented compile")
+
+    poc = result_dir / "poc"
+    if not poc.is_file() or not poc.stat().st_size:
+        raise ValueError("ARVO probing requires the staged official PoC")
+    container = context["container"]
+    copied = _run(["docker", "cp", str(poc), f"{container}:/tmp/poc"])
+    if copied.returncode != 0:
+        _write_log(result_dir, "probe_poc_copy.log", copied)
+        return {
+            "status": "failed",
+            "phase": "copy_poc",
+            "returncode": copied.returncode,
+            "trace": str(output),
+        }
+
+    proc = _docker_exec(container, "/bin/arvo run", timeout=7200)
+    _write_log(result_dir, "probe_run_vulnerable.log", proc)
+    combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    event_lines = [
+        line for line in combined.splitlines()
+        if re.search(r"(?:PROBE_EVT|ASSERT_EVT)\b", line)
+    ]
+    crashed = proc.returncode != 0 and any(
+        marker in combined
+        for marker in (
+            "AddressSanitizer", "MemorySanitizer", "UndefinedBehaviorSanitizer",
+            "runtime error:", "SEGV", "ABORTING",
+        )
+    )
+    result = "crash" if crashed else ("clean" if proc.returncode == 0 else "error")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with output.open("w", encoding="utf-8") as trace:
+        trace.write(f"CASE name={case_name} rc={proc.returncode} result={result}\n")
+        for line in event_lines:
+            trace.write(line + "\n")
+        trace.write("ENDCASE\n")
+    allowed = expected_returncodes if expected_returncodes is not None else [0]
+    matched = proc.returncode in allowed
+    _update_state(
+        result_dir,
+        context,
+        phase="probe_ran",
+        probe_run_returncode=proc.returncode,
+        probe_run_result=result,
+        probe_run_matched=matched,
+    )
+    return {
+        "status": "completed" if matched else "failed",
+        "phase": "run",
+        "returncode": proc.returncode,
+        "result": result,
+        "matched": matched,
+        "event_lines": len(event_lines),
+        "trace": str(output),
+        "log": str(result_dir / "arvo_workspace" / "probe_run_vulnerable.log"),
+    }
+
+
 def _restore_workspace_for_new_attempt(result_dir: Path) -> bool:
     """Rebuild the workspace when a previous run's cleanup removed it.
 
     Returns whether a restore happened; a live container is left untouched.
 
-    Recreating always produces the vulnerable baseline, which is where Stage 04
-    begins. That also resets the phase, so a caller that lost its container
+    Recreating always produces the vulnerable baseline, which is where assertion
+    verification begins. That also resets the phase, so a caller that lost its
+    container
     mid-differential and asks to apply the fixed patch is turned away by the
     patch contract rather than having fixed instrumentation applied to
     vulnerable source.
@@ -437,7 +580,7 @@ def apply_instrumentation(
     result_dir: Path, patch: Path, *, runtime_disambiguation: bool = False
 ) -> int:
     marker = _require_execution_authorization(result_dir, runtime_disambiguation)
-    # A re-run of Stage 04 meets a workspace the previous run's cleanup removed.
+    # A re-run of assertion verification meets a workspace the previous run's cleanup removed.
     # Restore it before the patch contract is checked: recreating resets the
     # phase to a vulnerable one, which is the side the stage opens with.
     restored = _restore_workspace_for_new_attempt(result_dir)
@@ -454,8 +597,8 @@ def apply_instrumentation(
         return copied.returncode
     applied = _docker_exec(
         container,
-        f"git -C {shlex.quote(root)} apply --check {remote} && "
-        f"git -C {shlex.quote(root)} apply {remote}",
+        f"git -C {shlex.quote(root)} apply --recount --check {remote} && "
+        f"git -C {shlex.quote(root)} apply --recount {remote}",
     )
     _write_log(result_dir, "instrumentation_apply.log", applied)
     if applied.returncode == 0:
@@ -494,7 +637,7 @@ def validate_instrumentation_plan(
     """Compile both frozen instrumentation patches in disposable ARVO containers."""
     marker = _require_frozen_spec(result_dir)
     spec = _load(result_dir / "candidate_assertions.json")
-    field_bindings = _load(result_dir / "field_bindings.json")
+    field_bindings = _effective_field_bindings(result_dir)
     context = _context(result_dir)
     checks: dict[str, Any] = {}
     for version, patch, image in (
@@ -589,7 +732,7 @@ def validate_instrumentation_side(
         raise ValueError(f"unsupported instrumentation side: {version}")
     marker = _require_frozen_spec(result_dir)
     spec = _load(result_dir / "candidate_assertions.json")
-    field_bindings = _load(result_dir / "field_bindings.json")
+    field_bindings = _effective_field_bindings(result_dir)
     context = _context(result_dir)
     expected, patch_version = _require_persisted_instrumentation_patch(
         result_dir, patch
@@ -737,7 +880,7 @@ def reset_source(result_dir: Path) -> int:
     Drops any throwaway instrumentation (e.g. a Stage 02 runtime-disambiguation marker)
     so a later stage starts from an unmodified tree. Additive: no default flow calls this;
     it exists for the bounded Stage 02 disambiguation escalation to hand a clean workspace
-    back to Stage 04.
+    back to Stage 03.
     """
     context = _context(result_dir)
     root = _source_root(result_dir)
@@ -788,7 +931,11 @@ def compile_target(
 ) -> int:
     """Incrementally rebuild the active target in the existing configured tree."""
     _require_execution_authorization(result_dir, runtime_disambiguation)
-    _verify_source_fingerprint(result_dir)
+    state = _load(_state_path(result_dir))
+    # A stock fixed-side oracle replay is intentionally uninstrumented.  Only
+    # an instrumented assertion build needs the persisted probe fingerprint.
+    if version == "vulnerable" or str(state.get("instrumentation_source_sha256") or ""):
+        _verify_source_fingerprint(result_dir)
     context = _context(result_dir)
     root = _source_root(result_dir)
     target = target or context["target"]
@@ -885,9 +1032,13 @@ def run_case(
     if runtime_disambiguation:
         _require_runtime_disambiguation(result_dir)
         _verify_source_fingerprint(result_dir)
-    elif "instrumented" in str(state.get("phase") or "") or version == "fixed":
+    elif "instrumented" in str(state.get("phase") or "") or (
+        version == "fixed" and str(state.get("instrumentation_source_sha256") or "")
+    ):
         _require_frozen_spec(result_dir)
         _verify_source_fingerprint(result_dir)
+    elif version == "fixed":
+        _require_frozen_spec(result_dir)
     proc = _docker_exec(context["container"], "/bin/arvo run", timeout=300)
     _write_log(result_dir, f"{version}_run.log", proc)
     combined = proc.stdout + "\n" + proc.stderr

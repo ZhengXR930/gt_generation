@@ -44,7 +44,7 @@ export GT_CODEX_PROVIDER_ENV_KEY='OPENAI_API_KEY'
 export GT_CODEX_PROVIDER_BRIDGE='modelhub_crawl'
 export GT_CODEX_PROVIDER_BRIDGE_TARGET_URL='https://aidp-i18ntt-sg.byteintl.net/api/modelhub/online/v2/crawl?ak=${OPENAI_API_KEY}'
 export GT_CODEX_PROVIDER_BRIDGE_MAX_TOKENS='16384'
-export GT_AGENT_MODEL='gpt-5.4-2026-03-05'
+export GT_AGENT_MODEL='gpt-5.6-luna'
 ```
 
 Current standalone Codex CLI rejects `wire_api=chat`. For Chat Completions-only

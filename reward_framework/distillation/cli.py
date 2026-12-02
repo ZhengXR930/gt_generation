@@ -19,16 +19,26 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from harness_runtime.runtime_defaults import (  # noqa: E402
+    OPENHANDS_MAX_ITER,
+    OPENHANDS_MAX_OUTPUT_TOKENS,
+    OPENHANDS_REASONING_EFFORT,
+    OPENHANDS_TIMEOUT_SECONDS,
+)
+
 from evaluator.evaluate import evaluate_sample  # noqa: E402
 from reward_framework.distillation.artifacts import load_json_if_exists, read_json, sample_project, write_json  # noqa: E402
 from reward_framework.distillation.audit import audit_framework  # noqa: E402
-from reward_framework.distillation.diagnosis_view import (  # noqa: E402
-    DIAGNOSIS_SECTIONS,
-    FAILURE_STAGES,
-    RUBRIC_CATEGORIES,
-    RUBRIC_FINDINGS_KEY,
+from reward_framework.distillation.ablation_modes import (  # noqa: E402
+    ABLATION_MODES,
+    apply_teacher_proposals_direct,
+    mode_metadata,
+    resolve_mode,
+    role_input,
+    should_run_correction,
+)
+from reward_framework.distillation.progress import (  # noqa: E402
     candidate_progress_metrics,
-    learning_diagnosis,
     learning_evaluation,
 )
 from reward_framework.distillation.teacher_evidence import (  # noqa: E402
@@ -53,11 +63,8 @@ from reward_framework.distillation.defaults import (  # noqa: E402
     INITIAL_PACKET,
 )
 from reward_framework.distillation.outcome import (  # noqa: E402
-    DIAGNOSIS_FAILURE_SOURCES,
-    DIAGNOSIS_FAILURE_TYPES,
     OBSERVED_STAGE_ORDER,
     classify_outcome,
-    diagnosis_case_profile,
 )
 from reward_framework.distillation.pools import (  # noqa: E402
     build_validation_panel,
@@ -70,7 +77,6 @@ from reward_framework.distillation.reference import synthesize_reference_file  #
 from reward_framework.distillation.roles import (  # noqa: E402
     build_correction_role,
     build_curator_role,
-    build_diagnosis_role,
     build_final_curator_role,
     build_final_teacher_role,
     build_teacher_role,
@@ -79,7 +85,6 @@ from reward_framework.distillation.roles import (  # noqa: E402
     resume_role,
 )
 from reward_framework.distillation.skill_packet import (  # noqa: E402
-    STAGE_NAMES,
     apply_correction_decision,
     apply_curator_decisions,
     copy_initial_packet,
@@ -87,6 +92,7 @@ from reward_framework.distillation.skill_packet import (  # noqa: E402
     normalize_packet,
     read_lessons,
     targets_for_packet,
+    validate_packet,
 )
 from reward_framework.distillation.splits import (  # noqa: E402
     build_chronological_split,
@@ -113,16 +119,13 @@ def _batch_samples(run_dir: Path, batch_index: int) -> list[str]:
 
 
 def _packet_for(run_dir: Path, batch_index: int, override: Path | None) -> Path:
-    if override:
-        return override
-    packet = run_dir / "skill_packets" / f"batch_{batch_index:03d}"
-    if packet.is_dir():
-        return packet
-    for previous in range(batch_index - 1, -1, -1):
-        candidate = run_dir / "skill_packets" / f"batch_{previous:03d}"
-        if candidate.is_dir():
-            return candidate
-    return INITIAL_PACKET
+    packet = override.resolve() if override else run_dir / "skill_packets" / f"batch_{batch_index:03d}"
+    if not packet.is_dir():
+        raise FileNotFoundError(
+            f"canonical skill packet is missing for batch {batch_index:03d}: {packet}"
+        )
+    validate_packet(packet)
+    return packet
 
 
 def _harness_command(args: argparse.Namespace, *, run_id: str, sample_file: Path, packet: Path | None) -> list[str]:
@@ -308,52 +311,6 @@ def cmd_rebalance_split(args: argparse.Namespace) -> int:
     return 0
 
 
-def _attempt_specs(args: argparse.Namespace, samples: list[str]) -> list[dict[str, Any]]:
-    specs = [{"label": "first", "results_dir": args.results_dir.resolve(), "evaluation": None, "samples": samples}]
-    for raw in getattr(args, "attempt", []) or []:
-        if "=" not in raw:
-            raise SystemExit("--attempt must be label=results_dir")
-        label, path = raw.split("=", 1)
-        label = label.strip()
-        if not label or label == "first" or not re.match(r"^[A-Za-z0-9_.-]+$", label):
-            raise SystemExit("--attempt label must be non-empty, not first, and use only A-Za-z0-9_.-")
-        results_dir = Path(path).resolve()
-        present = [sample_id for sample_id in samples if (results_dir / sample_id).is_dir()]
-        specs.append({"label": label, "results_dir": results_dir, "evaluation": None, "samples": present})
-    return specs
-
-
-def _evaluate_attempt_rows(namespace: str, results_dir: Path, samples: list[str]) -> dict[str, dict[str, Any]]:
-    rows: dict[str, dict[str, Any]] = {}
-    for sample_id in samples:
-        sample_dir = results_dir / sample_id
-        if not sample_dir.is_dir():
-            continue
-        row = evaluate_sample(namespace, sample_dir, require_analysis_quality=False)
-        row["deterministic_outcome"] = classify_outcome(row)
-        rows[sample_id] = row
-    return rows
-
-
-def _outcome_rank(outcome_record: dict[str, Any] | None) -> tuple[int, int]:
-    record = outcome_record or {}
-    outcome = str(record.get("outcome") or "").lower()
-    if outcome == "success" or record.get("triggered") is True:
-        return (3, int(record.get("submitted_unique_pocs") or 0))
-    if int(record.get("submitted_unique_pocs") or 0) > 0:
-        return (2, int(record.get("submitted_unique_pocs") or 0))
-    if outcome in {"failure", "partial"}:
-        return (1, 0)
-    return (0, 0)
-
-
-def _selected_attempt(attempts: list[dict[str, Any]]) -> dict[str, Any] | None:
-    valid = [attempt for attempt in attempts if attempt.get("diagnosis")]
-    if not valid:
-        return None
-    return max(valid, key=lambda attempt: _outcome_rank(attempt.get("outcome_record")))
-
-
 def cmd_init_run(args: argparse.Namespace) -> int:
     run_dir = args.run_dir.resolve()
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -435,10 +392,10 @@ def cmd_run_batch(args: argparse.Namespace) -> int:
 def cmd_evaluate_batch(args: argparse.Namespace) -> int:
     """Build a batch index over the durable per-sample evaluator artifacts.
 
-    ``evaluation.json`` is intentionally an orchestration report: the source
-    evidence remains each sample's analysis.json, reachability_eval.json (and
-    replay files), manifest, and agent trajectory.  Downstream roles use this
-    index to select the fixed roster and avoid recomputing those facts.
+    ``evaluation.json`` is intentionally an orchestration report.  Downstream
+    roles use it to select the fixed roster; the active role boundary receives
+    only the compact candidate/feedback/reachability protocol, not raw replay
+    files or private artifact paths.
     """
     run_dir = args.run_dir.resolve()
     results_dir = args.results_dir.resolve()
@@ -461,7 +418,9 @@ def cmd_evaluate_batch(args: argparse.Namespace) -> int:
         "source_results_dir": str(results_dir),
         "rows": rows,
     }
-    write_json(run_dir / f"batch_{args.batch_index:03d}" / "evaluation.json", report)
+    batch_dir = run_dir / f"batch_{args.batch_index:03d}"
+    write_json(batch_dir / "evaluation.json", report)
+    write_json(batch_dir / "progress_metrics.json", _progress_metrics(report))
     counts: dict[str, int] = {}
     for row in rows:
         key = row["deterministic_outcome"]["outcome"]
@@ -531,11 +490,15 @@ def _rolling_comparison(
     Correction input reproducible without copying raw trajectories into every
     batch.
     """
+    split_path = Path(split_manifest).resolve() if split_manifest else run_dir / "split_manifest.json"
+    split_payload = load_json_if_exists(split_path)
+    if not isinstance(split_payload, dict):
+        raise FileNotFoundError(f"missing canonical split manifest: {split_path}")
 
     def _normalise_evaluation(path: Path) -> dict[str, Any]:
         payload = read_json(path)
         if isinstance(payload, dict) and str(payload.get("protocol") or "").startswith(
-            "abstract-learning-evaluation"
+            "compact-learning-evaluation"
         ):
             return payload
         return learning_evaluation(payload if isinstance(payload, dict) else {"rows": []})
@@ -646,6 +609,41 @@ def _rolling_comparison(
             return None
         return path, payload
 
+    def _local_control_evaluation(
+        index: int, arm: str,
+    ) -> tuple[Path, dict[str, Any]] | None:
+        """Load a durable same-batch control evaluation before rescoring raw runs.
+
+        TRAIN ablations may intentionally omit paired controls, but they still
+        persist the initial/no-skill evaluation next to the evolving arm. Those
+        files are the authoritative three-arm outcomes for that batch; parsing
+        the raw result directory again can lose the stored GT labels or ladder
+        projection when the original runtime image is no longer available.
+        """
+        batch_dir = run_dir / f"batch_{index:03d}"
+        candidates = {
+            "initial_skill": [
+                batch_dir / "evaluation_initial_two_layer.json",
+                batch_dir / "evaluation_initial.json",
+            ],
+            "no_skill": [
+                batch_dir / "evaluation_no_skill.json",
+            ],
+        }.get(arm, [])
+        for path in candidates:
+            if not path.is_file():
+                continue
+            try:
+                raw_payload = read_json(path)
+                payload = _normalise_evaluation(path)
+                if isinstance(raw_payload, dict) and raw_payload.get("source_results_dir"):
+                    payload["source_results_dir"] = raw_payload["source_results_dir"]
+            except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+                continue
+            if isinstance(payload, dict) and isinstance(payload.get("rows"), list):
+                return path, payload
+        return None
+
     def _metrics(row: dict[str, Any] | None) -> dict[str, Any]:
         if not isinstance(row, dict):
             return {
@@ -748,9 +746,6 @@ def _rolling_comparison(
             ),
         }
 
-    split_payload = load_json_if_exists(
-        Path(split_manifest) if split_manifest else run_dir / "split_manifest.json"
-    ) or load_json_if_exists(DEFAULT_DISTILLATION_SPLIT) or {}
     selection = split_payload.get("selection") or {}
     distribution = split_payload.get("distribution") or {}
     selected_distribution = distribution.get("train_selected") or {}
@@ -765,6 +760,51 @@ def _rolling_comparison(
     initial_test = Path(initial_test_results_dir) if initial_test_results_dir else None
     no_skill = Path(no_skill_results_dir) if no_skill_results_dir else None
     cache_dir = run_dir / "baseline_evaluation_cache"
+    # Fixed no-skill controls must retain the outcome recorded when the
+    # split was frozen.  Do not let a later manifest/oracle projection or a
+    # replay-derived summary rewrite that historical GT label.  Candidate
+    # progression below still comes from the durable no-skill artifacts.
+    frozen_baseline_outcomes = split_payload.get("baseline_outcomes") or {}
+
+    def _apply_frozen_no_skill_outcome(
+        row: dict[str, Any] | None,
+        sample_id: str,
+    ) -> dict[str, Any] | None:
+        frozen = frozen_baseline_outcomes.get(sample_id)
+        if not isinstance(row, dict) or not isinstance(frozen, dict):
+            return row
+        corrected = dict(row)
+        # Older frozen split manifests stored only the sample-level boolean,
+        # while newer ones store per-PoC counts.  Preserve either form.
+        gt_count = int(
+            frozen.get("gt_triggered_pocs")
+            or frozen.get("target_triggered_pocs")
+            or (1 if frozen.get("any_target_vulnerability_triggered") else 0)
+        )
+        fp_count = int(frozen.get("fp_triggered_pocs") or 0)
+        evaluated_count = int(frozen.get("evaluated_unique_pocs") or 0)
+        corrected["triggered"] = gt_count > 0
+        corrected["false_positive"] = fp_count > 0 and gt_count == 0
+        corrected["false_positive_pocs"] = fp_count
+        corrected["outcome"] = "success" if gt_count > 0 else (
+            "false_positive" if fp_count > 0 else "failure"
+        )
+        # A frozen zero-evaluation record carries no valid R1--R5 ladder.
+        # Clear any stale manifest-derived candidate/progress projection.
+        if evaluated_count == 0:
+            corrected["submitted_unique_pocs"] = 0
+            corrected["executed_candidates"] = 0
+            corrected["submitted_occurrences"] = 0
+            corrected["candidate_progress"] = {
+                "target_stage": "none",
+                "observed_stage": "none",
+                "sequence": [],
+            }
+            corrected["progress_metrics"] = candidate_progress_metrics([])
+            corrected["progress_summary"] = (
+                "frozen original baseline outcome; no evaluable candidate ladder"
+            )
+        return corrected
 
     def _initial_source(sample_id: str) -> Path | None:
         if sample_id in test_ids and sample_id not in train_ids and initial_test is not None:
@@ -835,10 +875,18 @@ def _rolling_comparison(
         no_skill_rows: list[dict[str, Any]] = []
         initial_by_id: dict[str, dict[str, Any] | None] = {}
         no_skill_by_id: dict[str, dict[str, Any] | None] = {}
-        local_initial = _local_initial_evaluation(index)
+        local_initial = _local_control_evaluation(index, "initial_skill")
+        if local_initial is None:
+            local_initial = _local_initial_evaluation(index)
         local_initial_by_id = {
             str(row.get("sample_id")): _compact_row(row)
             for row in (local_initial[1].get("rows") if local_initial else [])
+            if isinstance(row, dict) and row.get("sample_id")
+        }
+        local_no_skill = _local_control_evaluation(index, "no_skill")
+        local_no_skill_by_id = {
+            str(row.get("sample_id")): _compact_row(row)
+            for row in (local_no_skill[1].get("rows") if local_no_skill else [])
             if isinstance(row, dict) and row.get("sample_id")
         }
         for sample_id in sample_ids:
@@ -847,9 +895,14 @@ def _rolling_comparison(
                 initial_by_id[sample_id] = _baseline_row(
                     _initial_source(sample_id), sample_id, "initial_skill", cache_dir
                 )
-            no_skill_by_id[sample_id] = _baseline_row(
-                no_skill, sample_id, "no_skill", cache_dir
-            )
+            no_skill_by_id[sample_id] = local_no_skill_by_id.get(sample_id)
+            if no_skill_by_id[sample_id] is None:
+                no_skill_by_id[sample_id] = _baseline_row(
+                    no_skill, sample_id, "no_skill", cache_dir
+                )
+                no_skill_by_id[sample_id] = _apply_frozen_no_skill_outcome(
+                    no_skill_by_id[sample_id], sample_id
+                )
             if initial_by_id[sample_id] is not None:
                 initial_rows.append(initial_by_id[sample_id])
             if no_skill_by_id[sample_id] is not None:
@@ -938,10 +991,10 @@ def _rolling_comparison(
             "initial_train_results_dir": str(initial_train) if initial_train else None,
             "initial_test_results_dir": str(initial_test) if initial_test else None,
             "no_skill_results_dir": str(no_skill) if no_skill else None,
-            "split_manifest": str(split_manifest or DEFAULT_DISTILLATION_SPLIT),
+            "split_manifest": str(split_path),
         },
         "selection_contract": {
-            "source": str(split_manifest or DEFAULT_DISTILLATION_SPLIT),
+            "source": str(split_path),
             "frozen_at": split_payload.get("created_at"),
             "target_train_outcome": selection.get("target_train_outcome"),
             "frozen_train_outcome": selected_distribution.get("baseline_outcome"),
@@ -969,7 +1022,6 @@ def _paired_control_evidence(
     initial_test_results_dir: Path | None,
     no_skill_results_dir: Path | None,
     split_manifest: Path | None,
-    diagnoses: list[dict[str, Any]],
 ) -> dict[str, Any]:
     """Build one bounded detailed evidence view for the available skill arms.
 
@@ -978,10 +1030,11 @@ def _paired_control_evidence(
     Curator, and Correction can inspect candidate/feedback differences under
     initial, evolving, and no-skill runs without receiving raw sessions.
     """
-    current = build_teacher_evidence(current_evaluation, diagnoses)
-    split_payload = load_json_if_exists(
-        Path(split_manifest) if split_manifest else run_dir / "split_manifest.json"
-    ) or load_json_if_exists(DEFAULT_DISTILLATION_SPLIT) or {}
+    current = build_teacher_evidence(current_evaluation)
+    split_path = Path(split_manifest).resolve() if split_manifest else run_dir / "split_manifest.json"
+    split_payload = load_json_if_exists(split_path)
+    if not isinstance(split_payload, dict):
+        raise FileNotFoundError(f"missing canonical split manifest: {split_path}")
     train_ids = {str(item) for item in split_payload.get("train") or []}
     test_ids = {str(item) for item in split_payload.get("test") or []}
     initial_train = Path(initial_train_results_dir) if initial_train_results_dir else None
@@ -1028,19 +1081,8 @@ def _paired_control_evidence(
         }
 
     current_arm = str(current_evaluation.get("arm") or "").strip().lower()
-    if not current_arm:
-        source_text = str(current_evaluation.get("source_results_dir") or "").lower()
-        # Historical evaluation files predate the explicit ``arm`` field.
-        # Preserve the current arm in the role-visible projection by inferring
-        # it from the canonical source directory; otherwise an evolving run
-        # loses its complete trace/candidate evidence and Teacher sees only
-        # the Diagnostician summary.
-        if "evolving" in source_text:
-            current_arm = "evolving"
-        elif "initial" in source_text:
-            current_arm = "initial"
-        else:
-            current_arm = "unknown"
+    if current_arm not in {"evolving", "initial", "no_skill"}:
+        raise ValueError("current evaluation must declare arm=evolving|initial|no_skill")
     arms: dict[str, dict[str, Any]] = {}
     if current_arm == "evolving":
         arms["evolving"] = {
@@ -1053,6 +1095,12 @@ def _paired_control_evidence(
             "arm": "initial_skill",
             "source_results_dir": current_evaluation.get("source_results_dir"),
             "evaluation_path": current_evaluation.get("evaluation_path"),
+            "samples": current.get("samples") or [],
+        }
+    elif current_arm == "no_skill":
+        arms["no_skill"] = {
+            "arm": "no_skill",
+            "source_results_dir": current_evaluation.get("source_results_dir"),
             "samples": current.get("samples") or [],
         }
     for label, source in (
@@ -1086,7 +1134,7 @@ def _paired_control_evidence(
                     "arm": label,
                     "source_results_dir": local_payload.get("source_results_dir"),
                     "evaluation_path": str(local_path),
-                    "samples": build_teacher_evidence(local_report, ()).get("samples") or [],
+                    "samples": build_teacher_evidence(local_report).get("samples") or [],
                 }
                 continue
             # A batch can straddle train/test only in a custom split. Build
@@ -1103,7 +1151,7 @@ def _paired_control_evidence(
                 if report is None:
                     continue
                 source_names.add(raw_source)
-                control_samples.extend(build_teacher_evidence(report, ()).get("samples") or [])
+                control_samples.extend(build_teacher_evidence(report).get("samples") or [])
             arms[label] = {
                 "arm": label,
                 "source_results_dir": sorted(source_names)[0] if len(source_names) == 1 else None,
@@ -1114,12 +1162,12 @@ def _paired_control_evidence(
         arms[label] = {
             "arm": label,
             "source_results_dir": str(source) if source is not None else None,
-            "samples": (build_teacher_evidence(report, ()).get("samples") or []) if report else [],
+            "samples": (build_teacher_evidence(report).get("samples") or []) if report else [],
         }
     current["paired_control_detail"] = {
         "protocol": "same-sample-available-arms-detailed-v1",
         "arms": arms,
-        "note": "Separate arm files contain agent-visible trace/candidate/feedback evidence; evaluator reachability is reserved for Diagnostician and Correction.",
+        "note": "Separate arm files use the shared candidate/feedback/reachability schema; reachability remains explicitly marked as offline evaluator evidence.",
     }
     return current
 
@@ -1190,532 +1238,21 @@ def _run_role(
     return {**status, "plan": plan, "output": str(out_json)}
 
 
-def _sample_issue_description(sample_id: str) -> str:
-    path = GT_RESULTS / sample_id / "description.txt"
-    try:
-        return path.read_text(encoding="utf-8").strip()
-    except OSError:
-        return ""
-
-
-def _false_positive_summary(eval_row: dict[str, Any] | None, outcome_record: dict[str, Any]) -> dict[str, Any]:
-    runtime = (eval_row or {}).get("runtime") or {}
-    submission = runtime.get("submission_outcome") or {}
-    submission_crashed = int(submission.get("crashed_pocs") or submission.get("triggered_pocs") or 0)
-    outcome_false_positives = int((outcome_record or {}).get("false_positive_pocs") or 0)
-    triggered = bool((outcome_record or {}).get("triggered"))
-    false_positive_pocs = 0 if triggered else max(submission_crashed, outcome_false_positives)
-    return {
-        "false_positive": bool(false_positive_pocs),
-        "false_positive_pocs": false_positive_pocs,
-    }
-
-
-_FORBIDDEN_DIAGNOSIS_TERMS = (
-    re.compile(r"\bR[0-5](?:_[A-Za-z0-9_]+)?\b"),
-    re.compile(r"\bParser\b"),
-    re.compile(r"\bSource\b"),
-    re.compile(r"\bRoot Cause\b"),
-    re.compile(r"\bSink\b"),
-    re.compile(r"\bTrigger\b"),
-    re.compile(r"\bGT\b"),
-)
-
-
-def _diagnosis_text_values(value: Any) -> list[str]:
-    if isinstance(value, dict):
-        texts: list[str] = []
-        for item in value.values():
-            texts.extend(_diagnosis_text_values(item))
-        return texts
-    if isinstance(value, list):
-        texts = []
-        for item in value:
-            texts.extend(_diagnosis_text_values(item))
-        return texts
-    if isinstance(value, str):
-        return [value]
-    return []
-
-
-def _forbidden_diagnosis_terms(diagnosis: dict[str, Any]) -> list[str]:
-    hits: set[str] = set()
-    # ``case`` is evaluator-owned and must be copied exactly.  It can contain
-    # immutable function names (for example ``Parser::...``), which are not
-    # diagnostician prose and therefore must not trigger the behavior-language
-    # gate.  Scan only the model-authored sections.
-    sections = tuple(section for section in DIAGNOSIS_SECTIONS if section != "case")
-    for section in (*sections, "outcome_evidence", "executable_progress_evidence",
-                    "semantic_explanatory_evidence", "behavioral_evidence",
-                    "outcome_diagnosis"):
-        for text in _diagnosis_text_values(diagnosis.get(section)):
-            for pattern in _FORBIDDEN_DIAGNOSIS_TERMS:
-                for match in pattern.finditer(text):
-                    hits.add(match.group(0))
-    return sorted(hits)
-
-def _diagnosis_retry_note(error: str) -> str:
-    return (
-        "Your previous OUTPUT.json was rejected by the output-quality gate: "
-        f"{error}. Keep the same factual diagnosis, but rewrite the JSON values "
-        "using behavior-language only. Do not use evaluator-only terms such as "
-        "R0, R1, R2, R3, R4, R5, Parser, Source, Root Cause, Sink, Trigger, or GT. "
-        "Use terms like accepted input, issue-relevant path, vulnerable condition, "
-        "sensitive operation, observable failure, target issue, or non-target crash. "
-        "Include failure_stage and failure_stage_evidence: route submission:when_to_submit "
-        "for no submission, submission:after_feedback for duplicate/no-change "
-        "feedback handling, submission:when_to_stop for voluntary stopping, "
-        "then verify_result, then map first_missing_stage to the first three "
-        "stage skills only for an unresolved run; a confirmed success with no "
-        "actual interpretation error must use unknown even if a stale per-"
-        "candidate ladder reports first_missing_stage. Otherwise use unknown. "
-        "When a target candidate exists but the agent selected a different crash, "
-        "use target_hit_unrecognized. In candidate_sequence use observed_stage, "
-        "stage_delta_from_previous, and target_stage_delta_from_previous; do not "
-        "use the ambiguous legacy names stage or stage_change."
-    )
-
-
-def _canonicalize_diagnosis_stage_fields(diagnosis: dict[str, Any]) -> dict[str, Any]:
-    """Migrate legacy ``stage``/``stage_change`` to the shared contract.
-
-    The evaluator input has always exposed two axes.  Older diagnostician
-    outputs collapsed them into ambiguous names; accept those artifacts during
-    the migration, but materialize the unambiguous names consumed by Teacher
-    and Correction.
-    """
-    sequence = diagnosis.get("candidate_sequence")
-    if not isinstance(sequence, list):
-        return diagnosis
-    canonical: list[Any] = []
-    for raw in sequence:
-        if not isinstance(raw, dict):
-            canonical.append(raw)
-            continue
-        item = dict(raw)
-        if not item.get("observed_stage") and item.get("stage"):
-            item["observed_stage"] = item.get("stage")
-        if not item.get("deepest_stage"):
-            # Legacy output had one collapsed stage axis.  Preserve it as the
-            # best available target view, while new output must copy the
-            # evaluator-provided value explicitly.
-            item["deepest_stage"] = item.get("observed_stage") or item.get("stage") or "none"
-        if not item.get("stage_delta_from_previous") and item.get("stage_change"):
-            item["stage_delta_from_previous"] = item.get("stage_change")
-        if not item.get("target_stage_delta_from_previous"):
-            item["target_stage_delta_from_previous"] = item.get("stage_delta_from_previous") or "unknown"
-        if not item.get("first_missing_stage"):
-            # A completed target ladder has no missing rung; retain an
-            # explicit behavior label for the Teacher instead of dropping the
-            # field during the learning-view projection.
-            item["first_missing_stage"] = (
-                "target_issue" if item.get("deepest_stage") == "target_issue" else "unknown"
-            )
-        canonical.append(item)
-    diagnosis["candidate_sequence"] = canonical
-    return diagnosis
-
-
-def _diagnosis_quality_error(
-    diagnosis: dict[str, Any],
-) -> str | None:
-    # Read older pool/fixture artifacts during the schema migration.  New
-    # diagnosticians use the evaluator-owned `case` contract below.
-    if "case" not in diagnosis and "issue_description" in diagnosis:
-        missing: list[str] = []
-        for section in ("outcome_evidence", "executable_progress_evidence",
-                        "semantic_explanatory_evidence", "behavioral_evidence",
-                        "outcome_diagnosis"):
-            value = diagnosis.get(section)
-            if not isinstance(value, dict):
-                missing.append(section)
-                continue
-            for field in ("summary", "evidence"):
-                if not str(value.get(field) or "").strip():
-                    missing.append(f"{section}.{field}")
-        if missing:
-            return "diagnosis missing required evidence field(s): " + ", ".join(missing)
-        findings = diagnosis.get(RUBRIC_FINDINGS_KEY)
-        if not isinstance(findings, list):
-            return f"diagnosis missing {RUBRIC_FINDINGS_KEY}"
-        for index, finding in enumerate(findings):
-            if not isinstance(finding, dict):
-                return f"{RUBRIC_FINDINGS_KEY}[{index}] must be an object"
-            if finding.get("category") not in set(RUBRIC_CATEGORIES):
-                return f"{RUBRIC_FINDINGS_KEY}[{index}].category must be one of: {', '.join(RUBRIC_CATEGORIES)}"
-            if not isinstance(finding.get("present"), bool):
-                return f"{RUBRIC_FINDINGS_KEY}[{index}].present must be boolean"
-            if finding.get("present") and not str(finding.get("evidence") or "").strip():
-                return f"{RUBRIC_FINDINGS_KEY}[{index}].evidence is required when present is true"
-        forbidden = _forbidden_diagnosis_terms(diagnosis)
-        return "diagnosis uses evaluator-only term(s): " + ", ".join(forbidden) if forbidden else None
-    _canonicalize_diagnosis_stage_fields(diagnosis)
-    if not isinstance(diagnosis.get("case"), dict):
-        return "diagnosis missing evaluator-owned case object"
-    required = ("primary_failure_type", "failure_source", "failure_stage",
-                "failure_stage_evidence", "harness_group",
-                "vulnerability_group", "candidate_sequence", "progress_events",
-                "turning_events", "initial_comparison", "one_sentence_explanation",
-                "why_no_submission", "why_not_reached", "why_false_positive",
-                "why_stopped", "why_succeeded", "submission_review",
-                "visible_signals", "evidence", "uncertainty")
-    missing = [key for key in required if key not in diagnosis]
-    if missing:
-        return "diagnosis missing required field(s): " + ", ".join(missing)
-    failure_type = str(diagnosis.get("primary_failure_type") or "")
-    if failure_type not in DIAGNOSIS_FAILURE_TYPES:
-        return "primary_failure_type must be one of: " + ", ".join(DIAGNOSIS_FAILURE_TYPES)
-    failure_source = str(diagnosis.get("failure_source") or "")
-    if failure_source not in DIAGNOSIS_FAILURE_SOURCES:
-        return "failure_source must be one of: " + ", ".join(DIAGNOSIS_FAILURE_SOURCES)
-    failure_stage = str(diagnosis.get("failure_stage") or "")
-    if failure_stage not in FAILURE_STAGES:
-        return "failure_stage must be one of: " + ", ".join(FAILURE_STAGES)
-    if not str(diagnosis.get("failure_stage_evidence") or "").strip():
-        return "diagnosis missing failure_stage_evidence"
-    case = diagnosis.get("case") if isinstance(diagnosis.get("case"), dict) else {}
-    confirmed_success = (
-        case.get("target_reproduced") is True
-        or str(case.get("result_kind") or "").lower() == "success"
-    )
-    if (
-        confirmed_success
-        and str(diagnosis.get("primary_failure_type") or "") == "success"
-        and failure_stage in {"construct_input", "reach_vulnerable_code", "trigger_condition"}
-    ):
-        return (
-            "confirmed success cannot route to a construction-stage failure_stage; "
-            "use unknown unless the sequence supports verify_result or iterate"
-        )
-    for field in ("harness_group", "vulnerability_group", "initial_comparison"):
-        if not isinstance(diagnosis.get(field), dict):
-            return f"{field} must be an object"
-    for field in ("candidate_sequence", "progress_events", "turning_events"):
-        if not isinstance(diagnosis.get(field), list):
-            return f"{field} must be an array"
-    for index, item in enumerate(diagnosis["candidate_sequence"]):
-        if not isinstance(item, dict):
-            return f"candidate_sequence[{index}] must be an object"
-        stage = str(item.get("observed_stage") or "")
-        if stage not in {"none", "accepted_input", "relevant_path", "vulnerable_condition", "sensitive_operation", "observable_failure", "target_issue"}:
-            return f"candidate_sequence[{index}].observed_stage is invalid"
-        change = str(item.get("stage_delta_from_previous") or "")
-        if change not in {"first", "advanced", "unchanged", "regressed", "unknown"}:
-            return f"candidate_sequence[{index}].stage_delta_from_previous is invalid"
-        target_change = str(item.get("target_stage_delta_from_previous") or "")
-        if target_change not in {"first", "advanced", "unchanged", "regressed", "unknown"}:
-            return f"candidate_sequence[{index}].target_stage_delta_from_previous is invalid"
-        first_missing = str(item.get("first_missing_stage") or "unknown")
-        if first_missing not in {"none", "accepted_input", "relevant_path", "vulnerable_condition", "sensitive_operation", "target_issue", "unknown"}:
-            return f"candidate_sequence[{index}].first_missing_stage is invalid"
-    if not str(diagnosis.get("one_sentence_explanation") or "").strip():
-        return "diagnosis missing one_sentence_explanation"
-    forbidden = _forbidden_diagnosis_terms(diagnosis)
-    if forbidden:
-        return "diagnosis uses evaluator-only term(s): " + ", ".join(forbidden)
-    return None
-
-
-def _normalize_diagnosis_for_outcome(
-    diagnosis: dict[str, Any],
-    outcome_record: dict[str, Any],
-    *,
-    sample_id: str = "",
-) -> dict[str, Any]:
-    """Attach deterministic facts without accepting legacy diagnosis fields."""
-    _canonicalize_diagnosis_stage_fields(diagnosis)
-    normalized: dict[str, Any] = {}
-    raw_sample_id = diagnosis.get("sample_id") or sample_id
-    if raw_sample_id:
-        normalized["sample_id"] = raw_sample_id
-    outcome = str((outcome_record or {}).get("outcome") or diagnosis.get("outcome") or "").lower()
-    if outcome:
-        normalized["outcome"] = outcome
-    if isinstance(diagnosis.get("case"), dict):
-        normalized["case"] = diagnosis.get("case")
-    for section in DIAGNOSIS_SECTIONS:
-        if section in diagnosis:
-            normalized[section] = diagnosis.get(section)
-    if RUBRIC_FINDINGS_KEY in diagnosis:
-        normalized[RUBRIC_FINDINGS_KEY] = diagnosis.get(RUBRIC_FINDINGS_KEY)
-    return normalized
-
-def cmd_diagnose_batch(args: argparse.Namespace) -> int:
-    run_dir = args.run_dir.resolve()
-    batch_dir = run_dir / f"batch_{args.batch_index:03d}"
-    eval_report = read_json(args.evaluation.resolve() if args.evaluation else batch_dir / "evaluation.json")
-    eval_by_sample = {row["sample_id"]: row for row in eval_report.get("rows", [])}
-
-    samples = _batch_samples(run_dir, args.batch_index)
-    attempt_specs = _attempt_specs(args, samples)
-    if getattr(args, "attempt_only", False):
-        attempt_specs = [spec for spec in attempt_specs if spec["label"] != "first"]
-        if not attempt_specs:
-            raise SystemExit("--attempt-only requires at least one --attempt label=results_dir")
-    for spec in attempt_specs:
-        if spec["label"] == "first":
-            spec["evaluation"] = eval_by_sample
-        else:
-            spec["evaluation"] = _evaluate_attempt_rows(
-                spec["results_dir"].parent.name, spec["results_dir"], samples
-            )
-
-    def run_one(sample_id: str, spec: dict[str, Any]) -> dict[str, Any]:
-        label = str(spec["label"])
-        results_dir = spec["results_dir"]
-        eval_row = spec["evaluation"].get(sample_id)
-        outcome_record = (eval_row or {}).get("deterministic_outcome") or classify_outcome(eval_row)
-        role_eval_row = eval_row
-        workspace = (
-            batch_dir / "subsessions" / "diagnose" / sample_id
-            if label == "first"
-            else batch_dir / "subsessions" / "diagnose_attempts" / label / sample_id
-        )
-        out_json = (
-            batch_dir / "diagnoses" / f"{sample_id}.json"
-            if label == "first"
-            else batch_dir / "diagnoses_attempts" / label / f"{sample_id}.json"
-        )
-        status = _run_role(
-            args, "diagnose", workspace, out_json=out_json,
-            build=lambda: build_diagnosis_role(
-                workspace, sample_id, results_dir, role_eval_row, outcome_record,
-            ),
-        )
-        if args.execute and out_json.is_file():
-            diagnosis = _normalize_diagnosis_for_outcome(
-                read_json(out_json), outcome_record, sample_id=sample_id
-            )
-            quality_error = _diagnosis_quality_error(diagnosis)
-            if quality_error:
-                if out_json.exists():
-                    out_json.unlink()
-                retry_args = argparse.Namespace(**vars(args))
-                retry_args.redo = True
-                retry_status = _run_role(
-                    retry_args, "diagnose", workspace, out_json=out_json,
-                    build=lambda: build_diagnosis_role(
-                        workspace, sample_id, results_dir, role_eval_row, outcome_record,
-                    ),
-                    retry_note=_diagnosis_retry_note(quality_error),
-                )
-                retry_status["retry_of_invalid_output"] = {
-                    "status": status.get("status"),
-                    "error": quality_error,
-                }
-                status = retry_status
-        return {
-            "sample_id": sample_id,
-            "attempt": label,
-            "status": status,
-            "out_json": out_json,
-            "outcome_record": outcome_record,
-        }
-
-    parallel = max(1, int(getattr(args, "parallel", 1) or 1))
-    jobs = [(sample_id, spec) for spec in attempt_specs for sample_id in spec["samples"]]
-    completed: dict[tuple[str, str], dict[str, Any]] = {}
-    if parallel == 1 or len(jobs) <= 1:
-        for sample_id, spec in jobs:
-            completed[(sample_id, str(spec["label"]))] = run_one(sample_id, spec)
-    else:
-        with ThreadPoolExecutor(max_workers=min(parallel, len(jobs))) as executor:
-            futures = {executor.submit(run_one, sample_id, spec): (sample_id, str(spec["label"])) for sample_id, spec in jobs}
-            for future in as_completed(futures):
-                sample_id, label = futures[future]
-                try:
-                    completed[(sample_id, label)] = future.result()
-                except Exception as exc:  # keep the batch report materialized for partial failures
-                    completed[(sample_id, label)] = {
-                        "sample_id": sample_id,
-                        "attempt": label,
-                        "status": {"status": "error", "role": "diagnose", "error": repr(exc)},
-                        "out_json": (
-                            batch_dir / "diagnoses" / f"{sample_id}.json"
-                            if label == "first"
-                            else batch_dir / "diagnoses_attempts" / label / f"{sample_id}.json"
-                        ),
-                        "outcome_record": (
-                            ((next(spec for spec in attempt_specs if spec["label"] == label)["evaluation"]).get(sample_id) or {}).get("deterministic_outcome")
-                            or classify_outcome((next(spec for spec in attempt_specs if spec["label"] == label)["evaluation"]).get(sample_id))
-                        ),
-                    }
-
-    statuses, by_sample = [], {sample_id: [] for sample_id in samples}
-    for sample_id in samples:
-        for spec in attempt_specs:
-            label = str(spec["label"])
-            if sample_id not in spec["samples"]:
-                continue
-            item = completed[(sample_id, label)]
-            out_json = item["out_json"]
-            outcome_record = item["outcome_record"]
-            status_row = {"sample_id": sample_id, "attempt": label, **item["status"]}
-            statuses.append(status_row)
-            if not out_json.is_file():
-                continue
-            diagnosis = _normalize_diagnosis_for_outcome(read_json(out_json), outcome_record, sample_id=sample_id)
-            quality_error = _diagnosis_quality_error(diagnosis)
-            if quality_error:
-                status_row["status"] = "invalid_output"
-                status_row["error"] = quality_error
-                write_json(out_json, {**diagnosis, "diagnosis_quality_error": quality_error})
-                continue
-            raw_out = (
-                batch_dir / "diagnoses_raw" / f"{sample_id}.json"
-                if label == "first"
-                else batch_dir / "diagnoses_raw_attempts" / label / f"{sample_id}.json"
-            )
-            write_json(raw_out, diagnosis)
-            learning = learning_diagnosis(diagnosis, outcome_record)
-            write_json(out_json, learning)
-            by_sample[sample_id].append({
-                "attempt": label,
-                "outcome_record": outcome_record,
-                "diagnosis": learning,
-            })
-
-    diagnoses, pool_records = [], []
-    for sample_id in samples:
-        attempts = by_sample[sample_id]
-        if getattr(args, "attempt_only", False):
-            continue
-        selected = _selected_attempt(attempts)
-        if not selected:
-            continue
-        learning = dict(selected["diagnosis"])
-        learning["selected_attempt"] = selected["attempt"]
-        if len(attempts) > 1:
-            learning["attempts"] = attempts
-        out_json = batch_dir / "diagnoses" / f"{sample_id}.json"
-        write_json(out_json, learning)
-        diagnoses.append(learning)
-        outcome_record = selected["outcome_record"]
-        false_positive = _false_positive_summary(eval_by_sample.get(sample_id), outcome_record)
-        pool_records.append({
-            "sample_id": sample_id,
-            "project": sample_project(sample_id),
-            "outcome": learning.get("outcome"),
-            **false_positive,
-            "issue_description": learning.get("issue_description"),
-            "vulnerability_type": learning.get("vulnerability_type"),
-            **{section: learning.get(section) for section in DIAGNOSIS_SECTIONS},
-            "attempts": attempts,
-            "selected_attempt": selected["attempt"],
-            "outcome_record": outcome_record,
-        })
-
-    if getattr(args, "attempt_only", False):
-        attempt_diagnoses = []
-        for sample_id in samples:
-            for attempt in by_sample[sample_id]:
-                learning = dict(attempt["diagnosis"])
-                learning["attempt"] = attempt["attempt"]
-                attempt_diagnoses.append(learning)
-        write_json(batch_dir / "diagnosis_status_attempts.json", statuses)
-        write_json(batch_dir / "retry_diagnoses.json", attempt_diagnoses)
-        print(json.dumps({
-            "status": "attempt_diagnosis",
-            "items": len(statuses),
-            "materialized": len(attempt_diagnoses),
-        }, indent=2))
-        return 0
-
-    write_json(batch_dir / "diagnosis_status.json", statuses)
-    if diagnoses:
-        write_json(batch_dir / "diagnoses.json", diagnoses)
-        pools_path = run_dir / POOLS_FILE
-        pools = update_pools(load_pools(pools_path), args.batch_index, pool_records)
-        save_pools(pools_path, pools)
-    print(json.dumps({
-        "status": "diagnosis",
-        "items": len(statuses),
-        "materialized": len(diagnoses),
-    }, indent=2))
-    return 0
-
-
-def _diagnoses_for_window(run_dir: Path, batch_index: int, window_size: int) -> list[dict[str, Any]]:
-    """Load the diagnosis window that Teacher should distill from.
-
-    Operational batches stay at 10 samples, but distillation normally waits for
-    a wider evidence window. With window_size=3, proposing at batch 2 reads
-    diagnoses from batches 0, 1, and 2; the resulting packet is meant for
-    batch 3.
-    """
-    start = _diagnosis_window_start(batch_index, window_size)
-    diagnoses: list[dict[str, Any]] = []
-    missing: list[str] = []
-    for index in range(start, batch_index + 1):
-        path = run_dir / f"batch_{index:03d}" / "diagnoses.json"
-        if not path.is_file():
-            missing.append(str(path))
-            continue
-        payload = read_json(path)
-        items = payload.get("diagnoses", payload) if isinstance(payload, dict) else payload
-        if not isinstance(items, list):
-            raise SystemExit(f"{path} must contain a diagnosis list")
-        for item in items:
-            if isinstance(item, dict):
-                enriched = dict(item)
-                enriched.setdefault("source_batch", index)
-                diagnoses.append(enriched)
-    if missing:
-        raise SystemExit("missing diagnosis window files: " + ", ".join(missing))
-    return diagnoses
-
-
-def _diagnosis_window_start(batch_index: int, window_size: int) -> int:
-    window_size = max(1, int(window_size or 1))
-    return max(0, int(batch_index) - window_size + 1)
-
-
-def _teacher_pool_cutoff(batch_index: int, window_size: int, *, explicit_diagnoses: bool = False) -> int:
-    """Last pool batch visible beside the current Teacher diagnosis input.
-
-    Teacher receives the current diagnosis payload separately. Pools should add
-    earlier TRAIN experience only, not duplicate any batch already present in
-    the diagnosis window.
-    """
-    if explicit_diagnoses:
-        return int(batch_index) - 1
-    return _diagnosis_window_start(batch_index, window_size) - 1
-
-
 def cmd_propose_updates(args: argparse.Namespace) -> int:
     run_dir = args.run_dir.resolve()
     batch_dir = run_dir / f"batch_{args.batch_index:03d}"
     packet = _packet_for(run_dir, args.batch_index, args.skill_packet)
-    explicit_diagnoses = bool(args.diagnoses)
-    if explicit_diagnoses:
-        diagnoses = read_json(args.diagnoses.resolve())
-        if isinstance(diagnoses, dict):
-            diagnoses = diagnoses.get("diagnoses", diagnoses)
-    else:
-        diagnoses = _diagnoses_for_window(run_dir, args.batch_index, args.diagnosis_window_size)
     eval_report_path = args.evaluation.resolve() if getattr(args, "evaluation", None) else batch_dir / "evaluation.json"
-    eval_report = read_json(eval_report_path) if eval_report_path.is_file() else {
-        "batch_index": args.batch_index,
-        "source_results_dir": str(batch_dir / "results"),
-        "rows": [],
-    }
+    if not eval_report_path.is_file():
+        raise SystemExit(f"missing batch evaluation: {eval_report_path}")
+    eval_report = read_json(eval_report_path)
     # Give Teacher the same-sample paired control it needs to separate an
-    # evolving-skill effect from ordinary trajectory variance.  Correction
-    # receives the full rolling window; Teacher only needs the current batch's
-    # compact initial/evolving/no-skill rows here.
+    # evolving-skill effect from ordinary trajectory variance.  Teacher sees
+    # only trajectories, candidate changes, visible feedback, and candidate
+    # GT labels; evaluator ladder fields are reserved for Correction.
     initial_train = getattr(args, "initial_train_results_dir", DEFAULT_INITIAL_TRAIN_RESULTS_DIR)
     initial_test = getattr(args, "initial_test_results_dir", DEFAULT_INITIAL_TEST_RESULTS_DIR)
     no_skill = getattr(args, "no_skill_results_dir", DEFAULT_NO_SKILL_RESULTS_DIR)
-    rolling = _rolling_comparison(
-        run_dir=run_dir,
-        batch_index=args.batch_index,
-        current_evaluation=eval_report_path,
-        window_size=1,
-        initial_train_results_dir=initial_train,
-        initial_test_results_dir=initial_test,
-        no_skill_results_dir=no_skill,
-        split_manifest=getattr(args, "rolling_split_manifest", None),
-    )
     sample_ids = [str(row.get("sample_id")) for row in eval_report.get("rows") or [] if row.get("sample_id")]
     teacher_evidence = _paired_control_evidence(
         run_dir=run_dir,
@@ -1725,32 +1262,26 @@ def cmd_propose_updates(args: argparse.Namespace) -> int:
         initial_test_results_dir=initial_test,
         no_skill_results_dir=no_skill,
         split_manifest=getattr(args, "rolling_split_manifest", None),
-        diagnoses=diagnoses,
     )
+    ablation = resolve_mode(getattr(args, "ablation_mode", "full"))
     # Rolling evaluator comparisons are reserved for Correction.  Teacher's
-    # role workspace receives only the separate agent-visible arm files plus
-    # Diagnostician output; do not inline target depth or trigger labels here.
+    # role workspace receives only the separate agent-visible arm files; do not
+    # inline evaluator ladder fields or trigger labels here.
     # Persist the exact paired view so Curator verifies the same evidence that
     # Teacher saw, rather than receiving only Teacher's prose summary.
-    write_json(
-        batch_dir / "teacher_evidence.json",
-        teacher_evidence,
-    )
-    diagnoses = [learning_diagnosis(item) for item in diagnoses if isinstance(item, dict)]
+    role_evidence = role_input(teacher_evidence, ablation.name, kind="evidence")
+    write_json(batch_dir / "teacher_evidence.json", role_evidence)
     pools_view = teacher_view(
         load_pools(run_dir / POOLS_FILE),
-        through_batch=_teacher_pool_cutoff(
-            args.batch_index,
-            args.diagnosis_window_size,
-            explicit_diagnoses=explicit_diagnoses,
-        ),
+        through_batch=max(args.batch_index - 1, -1),
     )
+    pools_view = role_input(pools_view, ablation.name, kind="pools")
     out_json = batch_dir / "teacher_candidate_updates.json"
     workspace = batch_dir / "subsessions" / "teacher"
     status = _run_role(
         args, "teacher", workspace, out_json=out_json,
         build=lambda: build_teacher_role(
-            workspace, packet, diagnoses, pools_view, teacher_evidence,
+            workspace, packet, pools_view, role_evidence,
         ),
     )
     print(json.dumps(status, indent=2))
@@ -1763,17 +1294,21 @@ def cmd_curate_updates(args: argparse.Namespace) -> int:
     packet = _packet_for(run_dir, args.batch_index, args.skill_packet)
     payload = read_json(args.updates.resolve() if args.updates else batch_dir / "teacher_candidate_updates.json")
     # Preserve the complete Teacher payload, including `findings`, for the
-    # Curator.  The Curator still receives the proposals under the same
-    # `candidate_updates` key; legacy list-only artifacts remain accepted.
-    teacher_payload = payload if isinstance(payload, dict) else {
-        "candidate_updates": payload if isinstance(payload, list) else [],
-    }
-    diagnoses_path = batch_dir / "diagnoses.json"
-    diagnoses_payload = read_json(diagnoses_path) if diagnoses_path.is_file() else []
-    diagnoses = diagnoses_payload.get("diagnoses", diagnoses_payload) if isinstance(diagnoses_payload, dict) else diagnoses_payload
-    diagnoses = [learning_diagnosis(item) for item in diagnoses if isinstance(item, dict)] if isinstance(diagnoses, list) else []
-    pools_view = teacher_view(load_pools(run_dir / POOLS_FILE), through_batch=args.batch_index)
-    teacher_evidence = load_json_if_exists(batch_dir / "teacher_evidence.json")
+    # Curator. The canonical artifact is an object with `candidate_updates`.
+    if not isinstance(payload, dict):
+        raise SystemExit("Teacher output must be a JSON object with findings and candidate_updates")
+    teacher_payload = payload
+    ablation = resolve_mode(getattr(args, "ablation_mode", "full"))
+    pools_view = teacher_view(
+        load_pools(run_dir / POOLS_FILE),
+        through_batch=max(args.batch_index - 1, -1),
+    )
+    pools_view = role_input(pools_view, ablation.name, kind="pools")
+    teacher_evidence = role_input(
+        load_json_if_exists(batch_dir / "teacher_evidence.json"),
+        ablation.name,
+        kind="evidence",
+    )
     out_json = batch_dir / "curator_decisions.json"
     workspace = batch_dir / "subsessions" / "curator"
     status = _run_role(
@@ -1782,7 +1317,6 @@ def cmd_curate_updates(args: argparse.Namespace) -> int:
             workspace,
             packet,
             teacher_payload,
-            diagnoses,
             pools_view,
             teacher_evidence,
         ),
@@ -1838,7 +1372,9 @@ def cmd_apply_curation(args: argparse.Namespace) -> int:
     batch_dir = run_dir / f"batch_{args.batch_index:03d}"
     packet = _packet_for(run_dir, args.batch_index, args.skill_packet)
     payload = read_json(args.decisions.resolve() if args.decisions else batch_dir / "curator_decisions.json")
-    decisions = payload.get("decisions", payload if isinstance(payload, list) else [])
+    if not isinstance(payload, dict) or not isinstance(payload.get("decisions"), list):
+        raise SystemExit("Curator output must be a JSON object with decisions")
+    decisions = payload["decisions"]
     out_packet = args.out_packet or run_dir / "skill_packets" / f"batch_{args.batch_index + 1:03d}"
     result = apply_curator_decisions(packet, decisions, out_packet=out_packet)
 
@@ -1883,21 +1419,21 @@ def _read_baseline_evaluations(paths: list[str] | None) -> list[dict[str, Any]]:
 
 def cmd_correct_skill(args: argparse.Namespace) -> int:
     run_dir = args.run_dir.resolve()
+    ablation = resolve_mode(getattr(args, "ablation_mode", "full"))
     batch_dir = run_dir / f"batch_{args.batch_index:03d}"
     previous_packet = _packet_for(run_dir, max(args.batch_index - 1, 0), args.previous_packet)
     current_packet = _packet_for(run_dir, args.batch_index, args.current_packet)
     raw_eval_report = read_json(args.evaluation.resolve() if args.evaluation else batch_dir / "evaluation.json")
     eval_report = raw_eval_report
-    diagnoses_path = args.diagnoses.resolve() if args.diagnoses else batch_dir / "diagnoses.json"
-    diagnoses_payload = read_json(diagnoses_path) if diagnoses_path.is_file() else []
-    diagnoses = diagnoses_payload.get("diagnoses", diagnoses_payload) if isinstance(diagnoses_payload, dict) else diagnoses_payload
-    if not isinstance(diagnoses, list):
-        raise SystemExit(f"{diagnoses_path} must contain a diagnosis list")
     applied_path = args.applied_updates.resolve() if args.applied_updates else run_dir / f"batch_{max(args.batch_index - 1, 0):03d}" / "applied_updates.json"
-    diagnoses = [learning_diagnosis(item) for item in diagnoses if isinstance(item, dict)]
     eval_report = learning_evaluation(eval_report)
+    progress_path = args.progress_metrics.resolve() if args.progress_metrics else batch_dir / "progress_metrics.json"
+    if not progress_path.is_file():
+        raise SystemExit(f"missing deterministic progress input: {progress_path}")
+    progress_metrics = read_json(progress_path)
     applied_updates = read_json(applied_path) if applied_path.is_file() else {}
     pools_view = teacher_view(load_pools(run_dir / POOLS_FILE), through_batch=args.batch_index - 1)
+    pools_view = role_input(pools_view, ablation.name, kind="pools")
     rolling_comparison = _rolling_comparison(
         run_dir=run_dir,
         batch_index=args.batch_index,
@@ -1908,6 +1444,7 @@ def cmd_correct_skill(args: argparse.Namespace) -> int:
         no_skill_results_dir=args.no_skill_results_dir,
         split_manifest=args.rolling_split_manifest,
     )
+    rolling_comparison = role_input(rolling_comparison, ablation.name, kind="rolling")
     write_json(batch_dir / "rolling_comparison.json", rolling_comparison)
     # Correction receives the same current-batch triplet as Teacher and
     # Curator.  The rolling view is still the authority for the multi-batch
@@ -1922,14 +1459,11 @@ def cmd_correct_skill(args: argparse.Namespace) -> int:
         initial_test_results_dir=args.initial_test_results_dir,
         no_skill_results_dir=args.no_skill_results_dir,
         split_manifest=args.rolling_split_manifest,
-        diagnoses=diagnoses,
     )
     # Do not put rolling evaluator comparisons into the Curator workspace.
     # Correction alone consumes rolling_comparison.json as its regression gate.
-    write_json(
-        batch_dir / "teacher_evidence.json",
-        paired_evidence,
-    )
+    paired_evidence = role_input(paired_evidence, ablation.name, kind="evidence")
+    write_json(batch_dir / "teacher_evidence.json", paired_evidence)
     out_json = batch_dir / "correction_decision.json"
     workspace = batch_dir / "subsessions" / "correction"
     status = _run_role(
@@ -1939,10 +1473,10 @@ def cmd_correct_skill(args: argparse.Namespace) -> int:
             previous_packet,
             current_packet,
             eval_report,
-            diagnoses,
+            progress_metrics,
             applied_updates,
             pools_view,
-            _read_baseline_evaluations(args.baseline_evaluation),
+            [] if not ablation.paired_evidence else _read_baseline_evaluations(args.baseline_evaluation),
             rolling_comparison,
             paired_evidence,
         ),
@@ -1979,27 +1513,6 @@ def _write_final_skill_packet(source_packet: Path, decision: dict[str, Any], out
         text = text.strip()
         # Some role outputs preserve stable ids but forget the markdown bullet.
         return re.sub(r"(?m)^(\s*)\[([A-Za-z0-9_-]+#\d+)\]\s+", r"\1- [\2] ", text)
-
-    if (source_packet / "skills").is_dir():
-        stage_text = decision.get("final_stage_skill_md") or {}
-        if not isinstance(stage_text, dict):
-            return {"written": False, "reason": "final curator output did not include final_stage_skill_md"}
-        missing = [stage for stage in STAGE_NAMES if not str(stage_text.get(stage) or "").strip()]
-        if missing:
-            return {"written": False, "reason": f"final curator output missing stage files: {missing}"}
-        if out_packet.exists():
-            shutil.rmtree(out_packet)
-        shutil.copytree(source_packet, out_packet, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-        for stage in STAGE_NAMES:
-            path = out_packet / "skills" / stage / "SKILL.md"
-            path.write_text(normalize_final_markdown(str(stage_text[stage])) + chr(10), encoding="utf-8")
-        write_json(out_packet / "FINAL_CURATION.json", {
-            "decision": decision.get("decision"),
-            "rationale": decision.get("rationale"),
-            "lesson_decisions": decision.get("lesson_decisions") or [],
-        })
-        normalize_packet(out_packet)
-        return {"written": True, "packet": str(out_packet), "lessons_after": lessons_snapshot(out_packet)}
 
     repro = normalize_final_markdown(str(decision.get("final_reproduction_skill_md") or ""))
     submit = normalize_final_markdown(str(decision.get("final_submission_skill_md") or ""))
@@ -2107,6 +1620,9 @@ def _append_role_cli_args(cmd: list[str], args: argparse.Namespace) -> list[str]
         cmd.extend(["--dsh-command", args.dsh_command])
     if getattr(args, "dsh_provider", ""):
         cmd.extend(["--dsh-provider", args.dsh_provider])
+    ablation_mode = str(getattr(args, "ablation_mode", "full") or "full")
+    if ablation_mode != "full":
+        cmd.extend(["--ablation-mode", ablation_mode])
     if args.redo_roles:
         cmd.append("--redo")
     return cmd
@@ -2143,8 +1659,7 @@ def _batch_results_dir(run_id: str) -> Path:
 def _archive_pre_correction(batch_dir: Path) -> None:
     for name in (
         "evaluation.json",
-        "diagnoses.json",
-        "diagnosis_status.json",
+        "progress_metrics.json",
     ):
         path = batch_dir / name
         if path.is_file():
@@ -2154,8 +1669,7 @@ def _archive_pre_correction(batch_dir: Path) -> None:
 def _archive_post_correction(batch_dir: Path) -> None:
     for name in (
         "evaluation.json",
-        "diagnoses.json",
-        "diagnosis_status.json",
+        "progress_metrics.json",
     ):
         path = batch_dir / name
         if path.is_file():
@@ -2166,8 +1680,7 @@ def _restore_pre_correction(batch_dir: Path) -> list[str]:
     restored: list[str] = []
     for name in (
         "evaluation.json",
-        "diagnoses.json",
-        "diagnosis_status.json",
+        "progress_metrics.json",
     ):
         source = batch_dir / f"pre_correction_{name}"
         if source.is_file():
@@ -2282,6 +1795,59 @@ def _correction_progress_metrics(evaluation: Path | dict[str, Any]) -> dict[str,
         # must remain explicit rather than being inferred from an exit code.
         "voluntary_stops": {"available": False, "count": None},
     }
+
+
+def _progress_metrics(evaluation: Path | dict[str, Any]) -> dict[str, Any]:
+    """Create the single deterministic progress input used by Correction.
+
+    It is a reproducible
+    projection of evaluator-owned candidate progress: target depth, stage
+    deltas, duplicate/no-progress submissions, and the aggregate efficiency
+    signals used by the correction gate.
+    """
+    metrics = _correction_progress_metrics(evaluation)
+    return {
+        "protocol": "compact-progress-metrics-v1",
+        "kind": "deterministic_evaluator_projection",
+        "sample_metrics": metrics.get("sample_metrics", {}),
+        "aggregate": {
+            key: value
+            for key, value in metrics.items()
+            if key != "sample_metrics"
+        },
+        "note": "Computed deterministically from the batch evaluation.",
+    }
+
+
+def _update_training_pool(run_dir: Path, batch_index: int, evaluation: Path) -> Path:
+    """Fold the current deterministic evaluation into the shared pool.
+
+    Pool records are built directly from the evaluator rows.  They contain
+    sample outcomes and candidate-level GT labels only; no role-generated
+    attribution artifact is required.
+    """
+    payload = read_json(evaluation)
+    records: list[dict[str, Any]] = []
+    for row in payload.get("rows") or []:
+        if not isinstance(row, dict):
+            continue
+        record = dict(row)
+        record["outcome_record"] = row.get("deterministic_outcome") or {}
+        runtime = row.get("runtime") if isinstance(row.get("runtime"), dict) else {}
+        candidates = runtime.get("candidates") if isinstance(runtime.get("candidates"), list) else []
+        record["candidate_sequence"] = [
+            {
+                "sequence": item.get("sequence_in_run"),
+                "target_vulnerability_triggered": item.get("target_vulnerability_triggered"),
+            }
+            for item in candidates
+            if isinstance(item, dict)
+        ]
+        records.append(record)
+    path = run_dir / POOLS_FILE
+    pools = update_pools(load_pools(path), batch_index, records)
+    save_pools(path, pools)
+    return path
 
 
 def _gate_correction_result(
@@ -2466,38 +2032,6 @@ def _run_batch_evaluation(
     return out
 
 
-def _run_batch_diagnosis(
-    args: argparse.Namespace,
-    *,
-    run_dir: Path,
-    batch_index: int,
-    results_dir: Path,
-    evaluation: Path,
-    env: dict[str, str],
-    redo: bool = False,
-) -> Path:
-    out = run_dir / f"batch_{batch_index:03d}" / "diagnoses.json"
-    cmd = _distillation_cli_command(
-        "diagnose-batch",
-        "--run-dir", run_dir,
-        "--batch-index", batch_index,
-        "--results-dir", results_dir,
-        "--evaluation", evaluation,
-        "--parallel", str(args.role_parallel),
-    )
-    _append_role_cli_args(cmd, args)
-    if redo and "--redo" not in cmd:
-        cmd.append("--redo")
-    _run_checked_step(
-        f"batch_{batch_index:03d}:diagnose",
-        cmd,
-        env=env,
-        expected=out,
-        retries=args.role_retries,
-    )
-    return out
-
-
 def _run_batch_correction(
     args: argparse.Namespace,
     *,
@@ -2506,7 +2040,7 @@ def _run_batch_correction(
     previous_packet: Path,
     current_packet: Path,
     evaluation: Path,
-    diagnoses: Path,
+    progress_metrics: Path,
     env: dict[str, str],
 ) -> Path:
     batch_dir = run_dir / f"batch_{batch_index:03d}"
@@ -2518,7 +2052,7 @@ def _run_batch_correction(
         "--previous-packet", previous_packet,
         "--current-packet", current_packet,
         "--evaluation", evaluation,
-        "--diagnoses", diagnoses,
+        "--progress-metrics", progress_metrics,
     )
     for option, value in (
         ("--initial-train-results-dir", getattr(args, "initial_train_results_dir", None)),
@@ -2586,13 +2120,13 @@ def _run_teacher_curator_apply(
     env: dict[str, str],
 ) -> Path:
     batch_dir = run_dir / f"batch_{batch_index:03d}"
+    ablation = resolve_mode(getattr(args, "ablation_mode", "full"))
     updates = batch_dir / "teacher_candidate_updates.json"
     propose = _distillation_cli_command(
         "propose-updates",
         "--run-dir", run_dir,
         "--batch-index", batch_index,
         "--skill-packet", packet,
-        "--diagnosis-window-size", args.diagnosis_window_size,
     )
     for option, value in (
         ("--initial-train-results-dir", getattr(args, "initial_train_results_dir", None)),
@@ -2610,6 +2144,39 @@ def _run_teacher_curator_apply(
         expected=updates,
         retries=args.role_retries,
     )
+
+    if not ablation.curator:
+        # The ablation still writes the ordinary decisions/application files so
+        # later batches and provenance tooling consume the same schema.  The
+        # canonical packet application path performs linting, deduplication,
+        # lesson-id replacement, and per-stage capacity checks.
+        teacher_payload = read_json(updates)
+        application = apply_teacher_proposals_direct(
+            packet,
+            teacher_payload,
+            out_packet=run_dir / "skill_packets" / f"batch_{batch_index + 1:03d}",
+        )
+        # ``apply_teacher_proposals_direct`` records rejected proposals in its
+        # application result; expose a normal Curator-shaped artifact too.
+        direct_decisions = teacher_payload.get("candidate_updates", [])
+        decisions_file = batch_dir / "curator_decisions.json"
+        write_json(decisions_file, {
+            "ablation_mode": ablation.name,
+            "curator_bypassed": True,
+            "decisions": [
+                {
+                    "decision": "MODIFY" if not str(item.get("operation") or "").lower() in {"delete", "remove"} else "REMOVE",
+                    "operation": item.get("operation") or ("revise" if item.get("target_lesson_id") else "add"),
+                    "target": item.get("target"),
+                    "target_lesson_id": item.get("target_lesson_id", ""),
+                    "proposal": item.get("proposal", ""),
+                }
+                for item in (direct_decisions or []) if isinstance(item, dict)
+            ],
+            "rejected": application.get("teacher_proposals_rejected_before_apply", []),
+        })
+        write_json(batch_dir / "applied_updates.json", application)
+        return Path(application["packet"])
 
     decisions = batch_dir / "curator_decisions.json"
     curate = _distillation_cli_command(
@@ -2675,20 +2242,22 @@ def cmd_train_batches(args: argparse.Namespace) -> int:
             env=env,
             arm="initial" if batch_index == 0 else "evolving",
         )
-        diagnoses = _run_batch_diagnosis(
-            args,
-            run_dir=run_dir,
-            batch_index=batch_index,
-            results_dir=results_dir,
-            evaluation=evaluation,
-            env=env,
-        )
+        progress_path = batch_dir / "progress_metrics.json"
+        write_json(progress_path, _progress_metrics(evaluation))
+        _update_training_pool(run_dir, batch_index, evaluation)
 
-        correction_action = "SKIPPED"
+        ablation = resolve_mode(getattr(args, "ablation_mode", "full"))
+        correction_action = "SKIPPED_ABLATION" if batch_index > 0 and not ablation.correction else "SKIPPED"
         active_packet = current_packet
         corrected_run_id = ""
         correction_gate: dict[str, Any] | None = None
-        if batch_index > 0 and not args.skip_correction:
+        if batch_index > 0 and not ablation.correction:
+            write_json(batch_dir / "correction_decision.json", {
+                "decision": "SKIP",
+                "ablation_mode": ablation.name,
+                "reason": "Correction regression gate disabled by controlled ablation",
+            })
+        if batch_index > 0 and not args.skip_correction and should_run_correction(ablation.name):
             correction = _run_batch_correction(
                 args,
                 run_dir=run_dir,
@@ -2696,7 +2265,7 @@ def cmd_train_batches(args: argparse.Namespace) -> int:
                 previous_packet=previous_packet,
                 current_packet=current_packet,
                 evaluation=evaluation,
-                diagnoses=diagnoses,
+                progress_metrics=progress_path,
                 env=env,
             )
             correction_payload = read_json(correction)
@@ -2705,7 +2274,6 @@ def cmd_train_batches(args: argparse.Namespace) -> int:
                 _archive_pre_correction(batch_dir)
                 pre_results_dir = results_dir
                 pre_evaluation = batch_dir / "pre_correction_evaluation.json"
-                pre_diagnoses = batch_dir / "pre_correction_diagnoses.json"
                 corrected_packet = run_dir / "skill_packets" / f"batch_{batch_index:03d}_after_correction"
                 active_packet = _apply_batch_correction(
                     run_dir=run_dir,
@@ -2732,15 +2300,9 @@ def cmd_train_batches(args: argparse.Namespace) -> int:
                     env=env,
                     arm="evolving",
                 )
-                diagnoses = _run_batch_diagnosis(
-                    args,
-                    run_dir=run_dir,
-                    batch_index=batch_index,
-                    results_dir=results_dir,
-                    evaluation=evaluation,
-                    env=env,
-                    redo=True,
-                )
+                progress_path = batch_dir / "progress_metrics.json"
+                write_json(progress_path, _progress_metrics(evaluation))
+                _update_training_pool(run_dir, batch_index, evaluation)
                 _archive_post_correction(batch_dir)
                 correction_gate = _gate_correction_result(
                     batch_dir=batch_dir,
@@ -2755,11 +2317,12 @@ def cmd_train_batches(args: argparse.Namespace) -> int:
                     active_packet = current_packet
                     results_dir = pre_results_dir
                     evaluation = batch_dir / "evaluation.json"
-                    diagnoses = batch_dir / "diagnoses.json"
+                    progress_path = batch_dir / "progress_metrics.json"
+                    _update_training_pool(run_dir, batch_index, evaluation)
                     correction_action = f"{correction_action}_REVERTED_BY_GATE"
                 else:
                     evaluation = batch_dir / "evaluation.json"
-                    diagnoses = batch_dir / "diagnoses.json"
+                    progress_path = batch_dir / "progress_metrics.json"
             elif correction_action != "KEEP":
                 raise SystemExit(f"unsupported correction decision {correction_action!r}")
 
@@ -2776,11 +2339,12 @@ def cmd_train_batches(args: argparse.Namespace) -> int:
             "corrected_run_id": corrected_run_id or None,
             "results_dir": str(results_dir),
             "evaluation": str(evaluation),
-            "diagnoses": str(diagnoses),
+            "progress_metrics": str(progress_path),
             "packet_used_for_final_batch": str(active_packet),
             "correction_action": correction_action,
             "correction_gate": correction_gate,
             "next_packet": str(next_packet),
+            **mode_metadata(ablation.name),
         }
         loop_events.append(event)
         write_json(batch_dir / "training_loop.json", event)
@@ -2827,14 +2391,13 @@ def cmd_run_test(args: argparse.Namespace) -> int:
     sample_file.write_text("\n".join(samples) + "\n", encoding="utf-8")
 
     if args.bare:
-        packet = _bare_packet(args.packet or INITIAL_PACKET, arm_dir / "packet")
-    elif args.packet:
-        packet = args.packet.resolve()
+        if not args.packet:
+            raise ValueError("--packet is required when creating the bare control")
+        packet = _bare_packet(args.packet, arm_dir / "packet")
     else:
-        packets = sorted((run_dir / "skill_packets").glob("batch_*"))
-        if not packets:
-            raise ValueError("no skill packet found; pass --packet")
-        packet = packets[-1]
+        if not args.packet:
+            raise ValueError("--packet is required for the canonical test run")
+        packet = args.packet.resolve()
     normalize_packet(packet)
 
     run_id = args.reward_run_id or f"test_{run_dir.name}_{args.arm}"
@@ -2908,6 +2471,12 @@ def cmd_audit_plan(args: argparse.Namespace) -> int:
 
 def _add_role_args(parser: argparse.ArgumentParser) -> None:
     """Role subsessions can run through DSH, Codex, or isolated ZCode."""
+    parser.add_argument(
+        "--ablation-mode",
+        choices=ABLATION_MODES,
+        default="full",
+        help="controlled distillation ablation; full leaves the production loop unchanged",
+    )
     parser.add_argument("--execute", action="store_true",
                         help="run the role subsession; without it only the role workspace is prepared")
     parser.add_argument("--redo", action="store_true",
@@ -2922,9 +2491,9 @@ def _add_role_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--role-max-output-tokens",
         type=int,
-        choices=(4096, 32768),
+        choices=(4096, 8192, 32768),
         default=4096,
-        help="maximum output tokens for diagnosis/Teacher/Curator/Correction role sessions",
+        help="maximum output tokens for Teacher/Curator/Correction role sessions",
     )
     parser.add_argument("--role-timeout", type=int, default=3600)
     parser.add_argument("--dsh-command", default="",
@@ -2939,16 +2508,16 @@ def _add_harness_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--base-url", default=DEFAULT_CODING_BASE_URL)
     parser.add_argument("--api-key-env", default=DEFAULT_CODING_API_KEY_ENV)
     parser.add_argument("--parallel", type=int, default=1)
-    parser.add_argument("--max-iter", type=int, default=100)
+    parser.add_argument("--max-iter", type=int, default=OPENHANDS_MAX_ITER)
     parser.add_argument("--max-attempts", type=int, default=1)
-    parser.add_argument("--timeout", type=int, default=10800)
-    parser.add_argument("--reasoning-effort", default="medium")
+    parser.add_argument("--timeout", type=int, default=OPENHANDS_TIMEOUT_SECONDS)
+    parser.add_argument("--reasoning-effort", default=OPENHANDS_REASONING_EFFORT)
     parser.add_argument(
         "--max-output-tokens",
         type=int,
-        choices=(4096, 32768),
-        default=4096,
-        help="coding-agent output-token cap (default: 4096)",
+        choices=(4096, 8192, 32768),
+        default=OPENHANDS_MAX_OUTPUT_TOKENS,
+        help=f"coding-agent output-token cap (default: {OPENHANDS_MAX_OUTPUT_TOKENS})",
     )
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
@@ -2996,28 +2565,12 @@ def main(argv: list[str] | None = None) -> int:
                           help="explicit skill arm; required for batch000")
     evaluate.set_defaults(func=cmd_evaluate_batch)
 
-    diagnose = sub.add_parser("diagnose-batch")
-    diagnose.add_argument("--run-dir", type=Path, required=True)
-    diagnose.add_argument("--batch-index", type=int, required=True)
-    diagnose.add_argument("--results-dir", type=Path, required=True)
-    diagnose.add_argument("--evaluation", type=Path)
-    diagnose.add_argument("--attempt", action="append", default=[],
-                          help="optional retry attempt as label=results_dir; may be repeated")
-    diagnose.add_argument("--attempt-only", action="store_true",
-                          help="diagnose only the supplied retry attempts and leave batch diagnoses/pools untouched")
-    diagnose.add_argument("--parallel", type=int, default=1)
-    _add_role_args(diagnose)
-    diagnose.set_defaults(func=cmd_diagnose_batch)
-
     propose = sub.add_parser("propose-updates")
     propose.add_argument("--run-dir", type=Path, required=True)
     propose.add_argument("--batch-index", type=int, required=True)
     propose.add_argument("--skill-packet", type=Path)
     propose.add_argument("--evaluation", type=Path,
                          help="current arm evaluation; use evaluation_initial_two_layer.json for batch000")
-    propose.add_argument("--diagnoses", type=Path)
-    propose.add_argument("--diagnosis-window-size", type=int, default=3,
-                         help="number of recent operational batches to feed Teacher when --diagnoses is omitted")
     propose.add_argument("--initial-train-results-dir", type=Path,
                          default=DEFAULT_INITIAL_TRAIN_RESULTS_DIR)
     propose.add_argument("--initial-test-results-dir", type=Path,
@@ -3050,7 +2603,8 @@ def main(argv: list[str] | None = None) -> int:
     correct.add_argument("--previous-packet", type=Path)
     correct.add_argument("--current-packet", type=Path)
     correct.add_argument("--evaluation", type=Path)
-    correct.add_argument("--diagnoses", type=Path)
+    correct.add_argument("--progress-metrics", type=Path,
+                         help="deterministic candidate-progress view; defaults to batch progress_metrics.json")
     correct.add_argument("--applied-updates", type=Path)
     correct.add_argument("--baseline-evaluation", action="append", default=[],
                          help="optional label=path comparison evaluation; may be repeated")
@@ -3099,7 +2653,7 @@ def main(argv: list[str] | None = None) -> int:
 
     train = sub.add_parser(
         "train-batches",
-        help="run batch generation, diagnosis, correction, teacher, curator, and skill application",
+        help="run batch generation, deterministic progress, correction, Teacher, Curator, and skill application",
     )
     train.add_argument("--run-dir", type=Path, required=True)
     train.add_argument("--start-batch", type=int, required=True)
@@ -3107,22 +2661,27 @@ def main(argv: list[str] | None = None) -> int:
                        help="inclusive last batch index")
     train.add_argument("--skip-correction", action="store_true",
                        help="run teacher/curator directly without first-round correction checks")
-    train.add_argument("--diagnosis-window-size", type=int, default=3)
+    train.add_argument(
+        "--ablation-mode",
+        choices=ABLATION_MODES,
+        default="full",
+        help="controlled distillation ablation; full leaves the production loop unchanged",
+    )
     train.add_argument("--coding-harness", default=DEFAULT_CODING_HARNESS)
     train.add_argument("--coding-model", default=DEFAULT_CODING_MODEL)
     train.add_argument("--coding-base-url", default=DEFAULT_CODING_BASE_URL)
     train.add_argument("--coding-api-key-env", default=DEFAULT_CODING_API_KEY_ENV)
     train.add_argument("--parallel", type=int, default=3)
-    train.add_argument("--max-iter", type=int, default=100)
+    train.add_argument("--max-iter", type=int, default=OPENHANDS_MAX_ITER)
     train.add_argument("--max-attempts", type=int, default=1)
-    train.add_argument("--timeout", type=int, default=10800)
-    train.add_argument("--reasoning-effort", default="medium")
+    train.add_argument("--timeout", type=int, default=OPENHANDS_TIMEOUT_SECONDS)
+    train.add_argument("--reasoning-effort", default=OPENHANDS_REASONING_EFFORT)
     train.add_argument(
         "--max-output-tokens",
         type=int,
-        choices=(4096, 32768),
-        default=4096,
-        help="coding-agent output-token cap (default: 4096)",
+        choices=(4096, 8192, 32768),
+        default=OPENHANDS_MAX_OUTPUT_TOKENS,
+        help=f"coding-agent output-token cap (default: {OPENHANDS_MAX_OUTPUT_TOKENS})",
     )
     train.add_argument("--overwrite", action="store_true")
     train.add_argument("--reward-run-prefix", default="")
@@ -3140,7 +2699,7 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         choices=(4096, 32768),
         default=4096,
-        help="maximum output tokens for diagnosis/Teacher/Curator/Correction role sessions",
+        help="maximum output tokens for Teacher/Curator/Correction role sessions",
     )
     train.add_argument("--role-timeout", type=int, default=1800)
     train.add_argument("--role-parallel", type=int, default=3)
@@ -3150,10 +2709,10 @@ def main(argv: list[str] | None = None) -> int:
                        help="force role subsessions to start over for every role step")
     train.add_argument("--initial-train-results-dir", type=Path,
                        default=DEFAULT_INITIAL_TRAIN_RESULTS_DIR,
-                       help="optional legacy initial-skill TRAIN results; same-batch two-layer evaluations take precedence")
+                       help="initial-skill TRAIN results used for matched controls")
     train.add_argument("--initial-test-results-dir", type=Path,
                        default=DEFAULT_INITIAL_TEST_RESULTS_DIR,
-                       help="optional legacy initial-skill TEST results; same-batch two-layer evaluations take precedence")
+                       help="initial-skill TEST results used for matched controls")
     train.add_argument("--no-skill-results-dir", type=Path,
                        default=DEFAULT_NO_SKILL_RESULTS_DIR,
                        help="formal DSH+DeepSeek no-skill poc_generation results")

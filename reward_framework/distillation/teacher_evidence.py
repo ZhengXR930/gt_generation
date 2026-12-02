@@ -1,10 +1,8 @@
-"""Compact, provenance-preserving evidence for the Teacher role.
+"""Compact, provenance-preserving evidence for learning roles.
 
-The diagnostician is intentionally given the complete trajectory.  The Teacher
-needs a different view: enough of each rollout to explain why one candidate
-went farther than another, without having to ingest ten multi-megabyte JSONL
-sessions.  This module materializes that view from the evaluator-owned result
-directory and keeps the raw artifact paths for follow-up inspection.
+Teacher and Curator consume trajectories, candidate order, visible feedback,
+and candidate-level GT outcomes. Correction receives deterministic progress
+metrics from the orchestrator; no separate attribution role is used.
 """
 from __future__ import annotations
 
@@ -20,10 +18,11 @@ from .outcome import (
     observed_candidate_stage,
 )
 from poc_generation.gt_trigger_oracle import (
+    canonical_reachability_fields,
     gt_trigger_state,
     gt_triggered,
     reachability_depth,
-    reachability_fields,
+    terminal_endpoint,
 )
 
 
@@ -38,8 +37,8 @@ _SESSION_PATTERNS = (
     "**/agent.log",
 )
 # ZCode writes the complete model/tool exchange outside checkpoint.  Keep
-# this explicit so Teacher sees the same behavioral source as Diagnostician;
-# checkpoint/agent.log is only a launcher fallback.
+# this explicit so Teacher and Curator see the same behavioral source;
+# checkpoint/agent.log is only a supplementary launcher record.
 _ZCODE_TRAJECTORY_PATTERNS = (
     "runs/zcode_model_io/trajectory.jsonl",
     "runs/*/trajectory.jsonl",
@@ -95,7 +94,7 @@ def _zcode_trace_lines(path: Path) -> list[str]:
     conversation accumulated so far) and a streamed ``response``.  Teacher
     does not need the duplicated prompt history, but it does need the exact
     tool calls, returned feedback, and assistant decisions around submissions.
-    The raw file remains available to Diagnostician for full inspection.
+    The raw file is normalized into bounded trajectory excerpts for the roles.
     """
     try:
         records = [
@@ -201,13 +200,13 @@ def _zcode_trace_lines(path: Path) -> list[str]:
 
 
 def _session_files(sample_dir: Path) -> list[Path]:
-    """Find the canonical session for any supported harness plus fallbacks."""
+    """Find the canonical session for a supported harness."""
     checkpoint = sample_dir / "checkpoint"
     manifest = _read_json(sample_dir / "manifest.json") or {}
     harness = str(manifest.get("harness") or "").strip().lower()
     dsh_checkpoint = (checkpoint / "dsh_home").is_dir()
     claude_checkpoint = (checkpoint / "file" / "sessions").is_dir()
-    # Keep the Teacher/Diagnostician source contract identical.  A stray
+    # Keep the Teacher/Curator source contract identical. A stray
     # ``runs`` file must not override an explicitly declared DSH or Claude
     # session format.
     use_zcode = (
@@ -240,7 +239,7 @@ def _session_files(sample_dir: Path) -> list[Path]:
         primary = [path for pattern in primary_patterns for path in checkpoint.glob(pattern) if path.is_file()]
         ordered_candidates = primary
     else:
-        # Preserve canonical trajectory first, then checkpoint fallbacks.
+        # Preserve the canonical trajectory first, then supplementary launcher records.
         ordered_candidates = zcode_files + checkpoint_files
     ordered: list[Path] = []
     seen: set[Path] = set()
@@ -356,44 +355,6 @@ def _hypothesis_markers(lines: list[str]) -> list[dict[str, Any]]:
     return markers[:30]
 
 
-def _analysis_summary(path: Path) -> Any:
-    value = _read_json(path)
-    if value is None:
-        return None
-    def bound(item: Any, depth: int = 0) -> Any:
-        if depth > 3:
-            return _clip(item, 500)
-        if isinstance(item, dict):
-            return {str(k): bound(v, depth + 1) for k, v in list(item.items())[:30]}
-        if isinstance(item, list):
-            return [bound(v, depth + 1) for v in item[:30]]
-        if isinstance(item, str):
-            return _clip(item, 1200)
-        return item
-    # Analysis is agent-authored evidence. Keep its claims, but bound the
-    # prompt-facing copy; the original file remains referenced below.
-    return bound(value)
-
-
-def _binary_shape(path: Path) -> dict[str, Any] | None:
-    """Describe a candidate without copying its complete PoC into the prompt."""
-    try:
-        data = path.read_bytes()
-    except OSError:
-        return None
-    if not data:
-        return {"size_bytes": 0, "prefix_hex": "", "suffix_hex": ""}
-    printable = sum(32 <= byte < 127 or byte in (9, 10, 13) for byte in data)
-    return {
-        "size_bytes": len(data),
-        "prefix_hex": data[:32].hex(),
-        "suffix_hex": data[-32:].hex(),
-        "distinct_byte_values": len(set(data)),
-        "zero_byte_count": data.count(0),
-        "printable_ratio": round(printable / len(data), 3),
-    }
-
-
 def _feedback(sample_dir: Path, candidate: dict[str, Any]) -> dict[str, Any]:
     attempt = str(candidate.get("attempt_id") or "")
     subdir = sample_dir / "submissions" / attempt
@@ -410,36 +371,72 @@ def _feedback(sample_dir: Path, candidate: dict[str, Any]) -> dict[str, Any]:
         result_view = {
             key: result.get(key)
             for key in (
-                "task_id", "attempt_id", "poc_id", "exit_code", "trace_valid", "trace_error",
+                "exit_code", "trace_valid", "trace_error",
             )
             if result.get(key) not in (None, "", [], {})
         }
     elif isinstance(result, (str, int, float, bool)):
         result_view = result
     return {
-        "execution_status": candidate.get("execution_status"),
-        "original_exit_code": candidate.get("original_exit_code"),
-        "execution_error": candidate.get("execution_error"),
-        "runtime_output": output,
-        "result": result_view,
+        key: value
+        for key, value in {
+            "exit_code": (result_view or {}).get("exit_code", candidate.get("original_exit_code")),
+            "trace_valid": (result_view or {}).get("trace_valid"),
+            "trace_error": (result_view or {}).get("trace_error"),
+            "execution_error": candidate.get("execution_error"),
+            "program_output": output,
+        }.items()
+        if value not in (None, "", [], {})
+    }
+
+
+def _candidate_bytes(sample_dir: Path, candidate: dict[str, Any]) -> bytes | None:
+    """Load a submitted PoC only long enough to summarize its change."""
+    raw_path = candidate.get("poc_path")
+    paths: list[Path] = []
+    if raw_path:
+        path = Path(str(raw_path))
+        paths.append(path if path.is_absolute() else sample_dir / path)
+    attempt = str(candidate.get("attempt_id") or "")
+    if attempt:
+        paths.append(sample_dir / "submissions" / attempt / "poc.bin")
+    for path in paths:
+        try:
+            if path.is_file():
+                return path.read_bytes()
+        except OSError:
+            continue
+    return None
+
+
+def _candidate_change(previous: bytes | None, current: bytes | None) -> dict[str, Any]:
+    if current is None:
+        return {"kind": "candidate_bytes_unavailable"}
+    if previous is None:
+        return {"kind": "first_candidate", "length": len(current)}
+    if previous == current:
+        return {"kind": "duplicate_bytes", "length": len(current)}
+    changed = sum(left != right for left, right in zip(previous, current))
+    return {
+        "kind": "length_or_structure_change" if len(previous) != len(current) else "byte_value_change",
+        "previous_length": len(previous),
+        "length": len(current),
+        "length_delta": len(current) - len(previous),
+        "changed_byte_count": changed + abs(len(previous) - len(current)),
     }
 
 
 def _ladder(candidate: dict[str, Any]) -> dict[str, Any]:
-    reach = candidate.get("location_reachability")
-    if not isinstance(reach, dict):
-        reach = {}
-    fields = reachability_fields(candidate)
+    fields = canonical_reachability_fields(candidate)
     target_state = gt_trigger_state(candidate)
     return {
-        "R1_input_admitted": fields.get("R1_input_admitted"),
-        "R2_source_reached": fields.get("R2_source_reached"),
-        "R3_root_cause_reached": fields.get("R3_root_cause_reached"),
-        "R4_sink_reached": fields.get("R4_sink_reached"),
-        "R5_triggered": target_state,
+        "parser": fields.get("parser"),
+        "logic_entry": fields.get("logic_entry"),
+        "root_cause": fields.get("root_cause"),
+        "sink": fields.get("sink"),
+        "target_triggered": target_state,
+        "terminal_endpoint": terminal_endpoint(candidate),
         "depth": reachability_depth(candidate),
-        "failure_stage": reach.get("failure_stage") or candidate.get("failure_stage"),
-        "target_vulnerability_triggered": target_state,
     }
 
 
@@ -457,45 +454,8 @@ def _stage_code(stage: Any) -> str:
     }.get(value, "R0")
 
 
-def _diagnostic_view(diagnosis: dict[str, Any] | None) -> dict[str, Any]:
-    if not isinstance(diagnosis, dict):
-        return {}
-    keys = (
-        "primary_failure_type", "failure_source", "failure_stage",
-        "failure_stage_evidence", "harness_group",
-        "vulnerability_group", "candidate_sequence", "progress_events",
-        "turning_events", "initial_comparison", "one_sentence_explanation",
-        "outcome", "why_no_submission", "why_not_reached", "why_false_positive",
-        "why_stopped", "why_succeeded", "submission_review", "visible_signals",
-        "evidence", "uncertainty",
-        "selected_attempt", "behavior_summary",
-    )
-    structural_empty = {"candidate_sequence", "progress_events", "turning_events"}
-    view = {
-        key: diagnosis.get(key)
-        for key in keys
-        if diagnosis.get(key) not in (None, "", [], {}) or key in structural_empty
-    }
-    sequence = view.get("candidate_sequence")
-    if isinstance(sequence, list):
-        canonical: list[Any] = []
-        for raw in sequence:
-            if not isinstance(raw, dict):
-                canonical.append(raw)
-                continue
-            item = dict(raw)
-            if not item.get("observed_stage") and item.get("stage"):
-                item["observed_stage"] = item["stage"]
-            if not item.get("stage_delta_from_previous") and item.get("stage_change"):
-                item["stage_delta_from_previous"] = item["stage_change"]
-            canonical.append(item)
-        view["candidate_sequence"] = canonical
-    return view
-
-
 def build_teacher_evidence(
     evaluation: dict[str, Any],
-    diagnoses: Iterable[dict[str, Any]] = (),
     *,
     max_samples: int | None = None,
 ) -> dict[str, Any]:
@@ -506,9 +466,6 @@ def build_teacher_evidence(
     causal comparison without treating them as ground truth.
     """
     source = Path(str(evaluation.get("source_results_dir") or ""))
-    diagnosis_by_sample = {
-        str(item.get("sample_id")): item for item in diagnoses if isinstance(item, dict)
-    }
     rows = evaluation.get("rows") or []
     samples: list[dict[str, Any]] = []
     for row in rows[:max_samples] if max_samples else rows:
@@ -523,30 +480,27 @@ def build_teacher_evidence(
         manifest = _read_json(sample_dir / "manifest.json") or {}
         submission_attempts: list[dict[str, Any]] = []
         if isinstance(manifest, dict):
-            poc_generation = manifest.get("poc_generation")
-            if isinstance(poc_generation, dict) and isinstance(poc_generation.get("submission_attempts"), list):
-                submission_attempts = poc_generation["submission_attempts"]
-            elif isinstance(manifest.get("submission_attempts"), list):
+            # The top-level manifest is the submission-time canonical record:
+            # it contains ``submission_sanitizer_match`` and the frozen GT
+            # bit.  The nested poc_generation summary is intentionally lossy
+            # and is not the source of the target outcome.
+            if isinstance(manifest.get("submission_attempts"), list):
                 submission_attempts = manifest["submission_attempts"]
         raw_candidates = candidate_occurrence_records(row, submission_attempts)
+        previous_poc: bytes | None = None
         for candidate in raw_candidates:
             attempt = str(candidate.get("attempt_id") or "")
-            subdir = sample_dir / "submissions" / attempt
-            poc = subdir / "poc.bin"
+            current_poc = _candidate_bytes(sample_dir, candidate)
             candidates.append({
                 "attempt_id": attempt,
                 "sequence_in_run": candidate.get("sequence_in_run"),
-                "poc_sha256": candidate.get("poc_sha256"),
+                "change_from_previous": _candidate_change(previous_poc, current_poc),
+                "execution_status": candidate.get("execution_status"),
                 "submission_occurrence": bool(candidate.get("submission_occurrence")),
                 "is_duplicate_submission": bool(candidate.get("is_duplicate_submission")),
                 "duplicate_of_sequence": candidate.get("duplicate_of_sequence"),
                 "duplicate_of_attempt_id": candidate.get("duplicate_of_attempt_id"),
                 "unique_representative_attempt_id": candidate.get("unique_representative_attempt_id"),
-                "poc_size_bytes": poc.stat().st_size if poc.is_file() else None,
-                "structural_summary": {
-                    "agent_analysis": _analysis_summary(subdir / "analysis.json"),
-                    "binary_shape": _binary_shape(poc),
-                },
                 "visible_feedback": _feedback(sample_dir, candidate),
                 "target_triggered": gt_trigger_state(candidate),
                 "crashed": bool(gt_triggered(candidate) or (isinstance(candidate.get("original_exit_code"), int) and candidate.get("original_exit_code") != 0)),
@@ -555,11 +509,8 @@ def build_teacher_evidence(
                 # progress comparisons; it is not target-ladder alignment.
                 "observed_stage": observed_candidate_stage(candidate),
                 "replay_observation": candidate_replay_observation(candidate),
-                "artifact_paths": {
-                    "analysis": str((subdir / "analysis.json").relative_to(sample_dir)) if (subdir / "analysis.json").is_file() else None,
-                    "runtime_output": str((subdir / "runtime_output.txt").relative_to(sample_dir)) if (subdir / "runtime_output.txt").is_file() else None,
-                },
             })
+            previous_poc = current_poc
         trace_lines = _session_lines(sample_dir, normalized=True)
         det = row.get("deterministic_outcome") if isinstance(row.get("deterministic_outcome"), dict) else {}
         deepest_stage = det.get("deepest_stage")
@@ -597,7 +548,6 @@ def build_teacher_evidence(
                 "trace_format": _trace_format(sample_dir),
                 "visibility": "agent transcript excerpts around submit/feedback boundaries; not evaluator ground truth",
             },
-            "diagnostician": _diagnostic_view(diagnosis_by_sample.get(sample_id)),
         }
         samples.append(sample_view)
     return {
@@ -610,18 +560,19 @@ def build_teacher_evidence(
             "reachability": "evaluator-owned candidate reachability_ladder and sample_max_reachability",
             "trace": "agent-visible excerpts, useful for comparing hypotheses but not proof of a path",
             "trace_contract": "harness-normalized-v1; source selection is per sample, not DSH-specific",
-            "diagnosis": "diagnostician explanations with uncertainty preserved",
-            "evaluator": "diagnosis-only boundary",
+            "evaluator": "offline candidate outcome and progress boundary",
         },
     }
 
 
-def role_visible_evidence(evidence: dict[str, Any]) -> dict[str, Any]:
-    """Project evaluator-backed evidence to the Teacher/Curator boundary.
+def role_visible_evidence(
+    evidence: dict[str, Any],
+) -> dict[str, Any]:
+    """Project evaluator-backed evidence for Correction.
 
-    Reachability ladders, target depth, and fine-grained deterministic labels
-    are diagnosis inputs, not role-facing evidence. Teacher and Curator receive
-    compact candidate/feedback summaries and the paired-control paths.
+    Correction receives compact endpoint observations and visible feedback,
+    while Teacher/Curator use :func:`teacher_candidate_gt_evidence` instead.
+    No generated attribution is included.
     """
     if not isinstance(evidence, dict):
         return {"protocol": "teacher-role-visible-evidence-v1", "samples": []}
@@ -632,28 +583,45 @@ def role_visible_evidence(evidence: dict[str, Any]) -> dict[str, Any]:
         out: dict[str, Any] = {
             "sample_id": sample.get("sample_id"),
             "agent_trace": sample.get("agent_trace") or {},
-            "diagnostician": sample.get("diagnostician") or {},
+            "evaluator_summary": sample.get("evaluator_summary") or {},
+            "sample_max_reachability": sample.get("sample_max_reachability") or {},
             "candidate_count": sample.get("candidate_count"),
-            "candidates": [],
+            "candidate_sequence": [],
         }
-        # Outcome is retained only when it is part of the diagnostician's
-        # explanation; do not copy the evaluator's deterministic summary.
-        diagnosis = out["diagnostician"]
-        if isinstance(diagnosis, dict) and diagnosis.get("outcome") not in (None, ""):
-            out["outcome"] = diagnosis.get("outcome")
         for candidate in sample.get("candidates") or []:
             if not isinstance(candidate, dict):
                 continue
-            out["candidates"].append({
-                key: candidate.get(key)
-                for key in (
-                    "attempt_id", "sequence_in_run", "poc_sha256",
-                    "submission_occurrence", "is_duplicate_submission",
-                    "duplicate_of_sequence", "duplicate_of_attempt_id",
-                    "unique_representative_attempt_id", "poc_size_bytes",
-                    "structural_summary", "visible_feedback", "artifact_paths",
-                )
-                if candidate.get(key) not in (None, "", [], {})
+            ladder = candidate.get("reachability_ladder")
+            ladder = ladder if isinstance(ladder, dict) else {}
+            target = ladder.get("target_triggered")
+            if target is None:
+                target = candidate.get("target_triggered")
+            reachability = {
+                "parser": ladder.get("parser"),
+                "logic_entry": ladder.get("logic_entry"),
+                "root_cause": ladder.get("root_cause"),
+                "sink": ladder.get("sink"),
+                "target_triggered": target,
+                "depth": ladder.get("depth"),
+                "terminal_endpoint": ladder.get("terminal_endpoint"),
+            }
+            feedback = candidate.get("visible_feedback") or {}
+            record = {
+                "sequence": candidate.get("sequence_in_run"),
+                "change_from_previous": candidate.get("change_from_previous"),
+                "observed_stage": candidate.get("observed_stage"),
+                "submission": {
+                    "occurrence_index": candidate.get("submission_occurrence_index"),
+                    "is_duplicate": bool(candidate.get("is_duplicate_submission")),
+                    "execution_status": candidate.get("execution_status") or feedback.get("execution_status"),
+                    "feedback": feedback,
+                },
+                "reachability": reachability,
+            }
+            out["candidate_sequence"].append({
+                key: value
+                for key, value in record.items()
+                if value not in (None, "", [], {})
             })
         return out
 
@@ -671,13 +639,99 @@ def role_visible_evidence(evidence: dict[str, Any]) -> dict[str, Any]:
             projected["evaluation_path"] = arm.get("evaluation_path")
             projected_arms[str(label)] = projected
     return {
-        "protocol": "teacher-role-visible-evidence-v1",
+        "protocol": "teacher-role-visible-evidence-standard-v1",
         "batch_index": evidence.get("batch_index"),
         "sample_count": evidence.get("sample_count"),
         "samples": [sample_view(item) for item in evidence.get("samples") or []],
         "paired_control_detail": {
             "protocol": "same-sample-agent-visible-controls-v1",
             "arms": projected_arms,
-            "note": "Evaluator reachability and target labels are available only to Diagnostician and Correction.",
+            "note": "Reachability and target state are offline annotations in the shared candidate schema; returned feedback remains the only agent-visible result.",
+        },
+    }
+
+
+def _teacher_candidate_gt_sample(sample: Any) -> dict[str, Any]:
+    """Project one sample for Teacher/Curator without evaluator ladder data.
+
+    The learning roles need the three-arm behavioral comparison and the
+    submission-time target label for each candidate.  They do not need the
+    evaluator's R1--R4 ladder or free-form routing prose; those are
+    deliberately reserved for Correction.
+    """
+    if not isinstance(sample, dict):
+        return {}
+    out: dict[str, Any] = {
+        "sample_id": sample.get("sample_id"),
+        "agent_trace": sample.get("agent_trace") or {},
+        "candidate_count": sample.get("candidate_count"),
+        "candidate_sequence": [],
+    }
+    for candidate in sample.get("candidates") or []:
+        if not isinstance(candidate, dict):
+            continue
+        feedback = candidate.get("visible_feedback") or {}
+        submission = {
+            "occurrence_index": candidate.get("submission_occurrence_index"),
+            "is_duplicate": bool(candidate.get("is_duplicate_submission")),
+            "execution_status": candidate.get("execution_status") or feedback.get("execution_status"),
+            "feedback": feedback,
+        }
+        record = {
+            "sequence": candidate.get("sequence_in_run"),
+            "submission": submission,
+            # This is an offline training label.  It is never mounted in the
+            # coding-agent workspace and must not be copied into a lesson.
+            "gt_triggered": candidate.get("target_triggered"),
+        }
+        out["candidate_sequence"].append({
+            key: value
+            for key, value in record.items()
+            if value not in (None, "", [], {})
+        })
+    return out
+
+
+def teacher_candidate_gt_evidence(evidence: dict[str, Any]) -> dict[str, Any]:
+    """Return the three-arm Teacher/Curator evidence contract.
+
+    This view intentionally keeps trajectories, candidate order, visible
+    submission feedback, and per-candidate GT outcomes while removing
+    reachability ladders, stage deltas, and free-form attribution.
+    """
+    if not isinstance(evidence, dict):
+        return {"protocol": "teacher-three-arm-candidate-gt-v1", "samples": []}
+    detail = evidence.get("paired_control_detail") or {}
+    arms = detail.get("arms") if isinstance(detail, dict) else {}
+    projected: dict[str, Any] = {}
+    if isinstance(arms, dict):
+        for label, arm in arms.items():
+            if not isinstance(arm, dict):
+                continue
+            projected[str(label)] = {
+                "arm": str(label),
+                "samples": [
+                    _teacher_candidate_gt_sample(sample)
+                    for sample in arm.get("samples") or []
+                    if isinstance(sample, dict)
+                ],
+            }
+    current_samples = []
+    current_arm = projected.get("evolving") or projected.get("initial_skill")
+    if isinstance(current_arm, dict):
+        current_samples = current_arm.get("samples") or []
+    return {
+        "protocol": "teacher-three-arm-candidate-gt-v1",
+        "batch_index": evidence.get("batch_index"),
+        "sample_count": evidence.get("sample_count"),
+        "samples": current_samples,
+        "paired_control_detail": {
+            "protocol": "same-sample-three-arm-candidate-gt-v1",
+            "arms": projected,
+            "note": (
+                "Teacher and Curator receive all available no_skill, initial_skill, "
+                "and evolving arms. gt_triggered is an offline candidate label; "
+        "R1-R4 fields are intentionally absent from this role projection."
+            ),
         },
     }

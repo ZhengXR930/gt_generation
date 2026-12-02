@@ -1,10 +1,9 @@
 """Sample-level outcome pools for the Teacher.
 
-The Teacher compares concrete diagnoses directly. ``pools.json`` is the only
-training memory: every entry comes from the diagnostician output plus the
-deterministic outcome for one sample. We intentionally avoid precomputed
-failure-mode keys so the Teacher can perform reason-level comparison instead of
-being constrained by mechanical buckets.
+``pools.json`` is the only training memory: every entry contains the
+deterministic sample outcome and the compact candidate-level outcome sequence.
+Trajectory and paired-arm evidence are mounted separately for the current
+batch; no post-hoc diagnosis artifact is stored in the pool.
 
 Folding is idempotent by batch. Re-running a batch replaces that batch's pool
 contribution instead of inflating counts.
@@ -14,8 +13,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Any
-
-from .diagnosis_view import DIAGNOSIS_SECTIONS, RUBRIC_CATEGORIES, RUBRIC_FINDINGS_KEY
 
 EXCERPT_CHARS = 640
 
@@ -61,7 +58,7 @@ def save_pools(path: Path, pools: dict[str, Any]) -> None:
 def merge_pools(*pool_sets: dict[str, Any]) -> dict[str, Any]:
     """Merge persisted pool snapshots, with later snapshots owning a batch.
 
-    A post-hoc diagnosis directory may contain only the current batch.  Its
+    A partial pool snapshot may contain only the current batch. Its
     Correction still needs the immediately preceding TRAIN batches, while a
     rerun of a batch must replace—not double count—its older pool records.
     """
@@ -69,7 +66,7 @@ def merge_pools(*pool_sets: dict[str, Any]) -> dict[str, Any]:
     for payload in pool_sets:
         if not isinstance(payload, dict):
             continue
-        # Upgrading legacy payloads must not mutate a caller-owned object.
+        # Normalization must not mutate a caller-owned object.
         source = json.loads(json.dumps(payload))
         _upgrade_in_place(source)
         for raw_batch in source.get("batches_seen") or []:
@@ -94,7 +91,7 @@ def merge_pools(*pool_sets: dict[str, Any]) -> dict[str, Any]:
 
 
 def update_pools(pools: dict[str, Any], batch_index: int, records: list[dict[str, Any]]) -> dict[str, Any]:
-    """Fold one batch of deterministic outcomes plus diagnoses into sample pools."""
+    """Fold one batch of deterministic outcomes into sample pools."""
     _upgrade_in_place(pools)
     _forget_batch(pools, batch_index)
     if batch_index not in pools["batches_seen"]:
@@ -129,7 +126,7 @@ def teacher_view(pools: dict[str, Any], *, limit: int = 80, through_batch: int |
 
     When regenerating old batches after later batches have been folded into
     pools.json, keep the Teacher's view chronological: batch N may only see
-    diagnoses from batches <= N. `limit` is a total input budget, not a
+    outcomes from batches <= N. `limit` is a total input budget, not a
     separate allowance for every outcome pool. Keep all counterexamples when
     possible; they are the evidence needed to learn and gate safe lessons.
     """
@@ -161,7 +158,6 @@ def teacher_view(pools: dict[str, Any], *, limit: int = 80, through_batch: int |
                 "Use labeled outcomes to assess candidate behaviors, but make future lessons conditional "
                 "only on public source or issue evidence, local observations, or the actual submission response."
             ),
-            "rubric_categories": list(RUBRIC_CATEGORIES),
             "note": (
                 "Use labeled success, crash-producing, and failure pools only as training evidence. A bare "
                 "crash/no-crash status is not future path feedback; use it to choose a source-informed next "
@@ -196,6 +192,54 @@ def teacher_view(pools: dict[str, Any], *, limit: int = 80, through_batch: int |
     }
 
 
+def compact_teacher_pools_view(view: dict[str, Any] | None) -> dict[str, Any]:
+    """Return the same compact candidate-outcome pool used by all roles."""
+    return compact_candidate_gt_pools_view(view)
+
+
+def compact_candidate_gt_pools_view(view: dict[str, Any] | None) -> dict[str, Any]:
+    """Return the historical pool allowed for Teacher and Curator.
+
+    The current learning contract gives these roles raw three-arm trajectories
+    and candidate-level GT labels.  Historical pools remain useful as outcome
+    counterexamples, but must not smuggle evaluator-only routing fields
+    (failure stage, ladder depth, or progress metrics) back into their input.
+    """
+    if not isinstance(view, dict):
+        return {}
+    out = dict(view)
+    allowed = {
+        "batch", "sample_id", "project", "outcome", "issue_description",
+        "vulnerability_type", "false_positive", "false_positive_pocs",
+        "candidate_outcomes",
+    }
+    for pool_name in (
+        "success_pool", "false_positive_pool", "crash_pool",
+        "failure_pool", "infrastructure_pool",
+    ):
+        samples = view.get(pool_name)
+        if not isinstance(samples, list):
+            continue
+        out[pool_name] = [
+            {
+                key: sample.get(key)
+                for key in allowed
+                if sample.get(key) not in (None, "", [], {})
+            }
+            for sample in samples
+            if isinstance(sample, dict)
+        ]
+    out["protocol"] = "teacher-candidate-gt-pools-view-v1"
+    out["comparison_policy"] = {
+        "mode": "three_arm_trajectory_candidate_gt",
+        "note": (
+            "Historical outcome counterexamples only; current candidate-level "
+            "trajectory evidence is supplied in paired_controls."
+        ),
+    }
+    return out
+
+
 def correction_view(
     pools: dict[str, Any],
     *,
@@ -211,8 +255,8 @@ def correction_view(
     recurring operational gap can be mistaken for an isolated current-batch
     accident, and generic existing advice is too easily treated as coverage.
 
-    ``window_size`` remains in the signature for CLI compatibility.  It only
-    governs the separately supplied matched comparison, not what behavioral
+    ``window_size`` only governs the separately supplied matched comparison,
+    not what behavioral
     evidence Correction may inspect.
     """
     del window_size
@@ -350,35 +394,40 @@ def _sample_record(
     outcome = outcome_record.get("outcome") or record.get("outcome")
     crashed_pocs = int(outcome_record.get("submission_crashed_pocs") or outcome_record.get("submission_triggered_pocs") or 0)
     false_positive_pocs = int(record.get("false_positive_pocs") or outcome_record.get("false_positive_pocs") or (crashed_pocs if crashed_pocs and outcome != "success" else 0))
-    return {
+    sample = {
         "batch": batch_index,
         "sample_id": record.get("sample_id"),
         "project": record.get("project"),
         "outcome": outcome,
         "issue_description": _short(record.get("issue_description")),
         "vulnerability_type": record.get("vulnerability_type"),
-        **{section: _short_value(record.get(section)) for section in DIAGNOSIS_SECTIONS},
-        RUBRIC_FINDINGS_KEY: _rubric_findings(record.get(RUBRIC_FINDINGS_KEY)),
         "false_positive": bool(record.get("false_positive") or outcome_record.get("false_positive") or false_positive_pocs),
         "false_positive_pocs": false_positive_pocs,
     }
+    sequence = record.get("candidate_sequence")
+    if isinstance(sequence, list):
+        # Keep only the compact candidate-level outcome trace needed by the
+        # next Teacher; long evaluator fields are projected
+        # away before the role workspace is materialized.
+        sample["candidate_sequence"] = sequence
+        sample["candidate_outcomes"] = [
+            {
+                "sequence": item.get("sequence"),
+                "gt_triggered": item.get("target_vulnerability_triggered"),
+            }
+            for item in sequence
+            if isinstance(item, dict)
+            and (
+                item.get("sequence") is not None
+                or item.get("target_vulnerability_triggered") is not None
+            )
+        ]
+    return sample
 
 
 def _short(value: Any, limit: int = EXCERPT_CHARS) -> str:
     text = str(value or "").strip()
     return text[:limit]
-
-
-def _short_value(value: Any, limit: int = EXCERPT_CHARS) -> Any:
-    if isinstance(value, dict):
-        return {
-            str(key): _short_value(item, limit=limit)
-            for key, item in value.items()
-            if item not in (None, "", [], {})
-        }
-    if isinstance(value, list):
-        return [_short_value(item, limit=limit) for item in value if item not in (None, "", [], {})]
-    return _short(value, limit=limit)
 
 
 def _visible_samples(samples: list[dict[str, Any]], through_batch: int | None) -> list[dict[str, Any]]:
@@ -409,25 +458,6 @@ def _false_positive_samples(samples: list[dict[str, Any]]) -> list[dict[str, Any
 
 def _is_false_positive_sample(sample: dict[str, Any]) -> bool:
     return bool(sample.get("false_positive")) or int(sample.get("false_positive_pocs") or 0) > 0
-
-
-def _rubric_findings(value: Any) -> list[dict[str, Any]]:
-    findings: list[dict[str, Any]] = []
-    if not isinstance(value, list):
-        return findings
-    allowed = set(RUBRIC_CATEGORIES)
-    for item in value:
-        if not isinstance(item, dict):
-            continue
-        category = str(item.get("category") or "")
-        if category not in allowed:
-            continue
-        findings.append({
-            "category": category,
-            "present": bool(item.get("present")),
-            "evidence": _short(item.get("evidence")),
-        })
-    return findings
 
 
 def _pool_view(samples: list[dict[str, Any]], *, limit: int = 80) -> list[dict[str, Any]]:
@@ -495,8 +525,7 @@ def _teacher_sample(sample: dict[str, Any]) -> dict[str, Any]:
             "outcome",
             "issue_description",
             "vulnerability_type",
-            *DIAGNOSIS_SECTIONS,
-            RUBRIC_FINDINGS_KEY,
+            "candidate_outcomes",
         )
         if sample.get(key) not in (None, "", [], {})
     }

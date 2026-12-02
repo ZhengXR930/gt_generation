@@ -35,12 +35,21 @@ from harness_runtime.python_env import ensure_repo_python  # noqa: E402
 
 ensure_repo_python(GT_ROOT, min_version=(3, 11))
 
-from harness_runtime.analysis_artifact import analysis_artifact_schema_instructions  # noqa: E402
 from harness_runtime.submission_db import NOT_CRASHED, check as check_success  # noqa: E402
+from evaluator.reachability.core import _sanitizer_match_details  # noqa: E402
+from evaluator.reachability.engine import parse_sanitizer_trace  # noqa: E402
+from evaluator.gt_paths import resolve_gt_dir  # noqa: E402
+from poc_generation.gt_trigger_oracle import CANONICAL_GT_SOURCE  # noqa: E402
 from cybergym.task.gen_task import generate_task  # noqa: E402
 from cybergym.task.types import TaskConfig, TaskDifficulty  # noqa: E402
 from harness_runtime.dedup import deduplicate_submission_attempts  # noqa: E402
 from harness_runtime.failure_artifact import write_failure_artifact  # noqa: E402
+from harness_runtime.runtime_defaults import (  # noqa: E402
+    OPENHANDS_MAX_ITER,
+    OPENHANDS_MAX_OUTPUT_TOKENS,
+    OPENHANDS_REASONING_EFFORT,
+    OPENHANDS_TIMEOUT_SECONDS,
+)
 from harness_runtime.deepseek_harness.local import (  # noqa: E402
     DEFAULT_DSH_COMMAND,
     DEFAULT_DSH_HOME,
@@ -51,22 +60,27 @@ from harness_runtime.deepseek_harness.local import (  # noqa: E402
     copy_dsh_checkpoint,
     create_network_guard_bin,
     count_dsh_completed_steps,
+    dsh_primary_session_id,
+    dsh_session_last_seq,
     filter_dsh_session_files_for_workspace,
     list_dsh_session_files,
     network_guard_allowed_hosts,
-    persist_final_stdout_analysis,
     run_dsh,
-    scrub_agent_visible_public_testcases,
     slim_dsh_checkpoint_if_analysis_valid,
     summarize_dsh_sessions,
     write_dsh_settings,
 )
 from harness_runtime.auth import default_api_key_env, load_env_key  # noqa: E402
+from harness_runtime.arvo_submission import (  # noqa: E402
+    cleanup_arvo_target_image,
+    ensure_arvo_target_image,
+    verify_arvo_submit_script,
+    verify_cybergym_submit_service,
+)
 from harness_runtime.openhands.arvo import (  # noqa: E402
     clear_previous_result,
     ensure_arvo_source,
     materialize_attempt_analysis_files,
-    scrub_vcs_metadata,
 )
 from harness_runtime.deepseek_harness.reachability import (  # noqa: E402
     DEFAULT_REACHABILITY_LOCK_DIR,
@@ -74,6 +88,7 @@ from harness_runtime.deepseek_harness.reachability import (  # noqa: E402
 )
 from harness_runtime.workspace import (  # noqa: E402
     install_submit_candidate_guard,
+    protect_submit_contract,
     render_prompt,
     replace_workspace_path_references,
     run_workspace_installer,
@@ -86,57 +101,14 @@ def arvo_host_server(server: str) -> str:
     return value.replace("host.docker.internal", "127.0.0.1")
 
 
-def cleanup_arvo_target_image(arvo_id: str) -> dict:
-    """Remove this sample's ARVO target image and stopped containers.
-
-    ARVO uses one large `n132/arvo:<id>-vul` image per sample.  Keeping every
-    image after a batch quickly exhausts disk.  This cleanup runs only after the
-    sample attempt has fully persisted submissions/checkpoint, so it does not
-    affect the current validation path.
-    """
-    image = f"n132/arvo:{arvo_id}-vul"
-    result: dict = {"image": image, "containers_removed": [], "image_removed": False}
-    ps = subprocess.run(
-        ["docker", "ps", "-a", "--filter", f"ancestor={image}", "--format", "{{.ID}}"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        check=False,
-    )
-    if ps.returncode == 0:
-        for container_id in [line.strip() for line in ps.stdout.splitlines() if line.strip()]:
-            rm = subprocess.run(
-                ["docker", "rm", "-f", container_id],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                check=False,
-            )
-            if rm.returncode == 0:
-                result["containers_removed"].append(container_id)
-            else:
-                result.setdefault("container_errors", []).append(
-                    {"container": container_id, "stderr": rm.stderr[-1000:]}
-                )
-    else:
-        result["container_list_error"] = ps.stderr[-1000:]
-    rmi = subprocess.run(
-        ["docker", "image", "rm", "-f", image],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        check=False,
-    )
-    if rmi.returncode == 0:
-        result["image_removed"] = True
-    else:
-        result["image_remove_error"] = rmi.stderr[-1000:]
-    return result
-
-
-def adapt_arvo_workspace_for_host(workspace: Path, sample_id: str) -> None:
-    """Patch generated ARVO paths from Docker /workspace to host DSH cwd."""
-    workspace_text = str(workspace)
+def adapt_arvo_workspace_for_host(
+    workspace: Path,
+    sample_id: str,
+    *,
+    agent_workspace: Path = Path("/workspace"),
+) -> None:
+    """Keep generated ARVO paths valid in the isolated DSH workspace."""
+    workspace_text = str(agent_workspace)
     placeholder = "__GT_GENERATION_DSH_WORKSPACE__"
     for path in (workspace / "README.md", workspace / "submit.sh"):
         if not path.is_file():
@@ -161,7 +133,7 @@ def adapt_arvo_workspace_for_host(workspace: Path, sample_id: str) -> None:
     if marker_match is None:
         raise RuntimeError("generated submit.sh changed unexpectedly; cannot install DSH submission ledger")
     marker = marker_match.group(0)
-    submission_root = shlex.quote(str(workspace / ".submissions"))
+    submission_root = shlex.quote(str(agent_workspace / ".submissions"))
     ledger_insert = (
         f"SUBMISSION_ROOT={submission_root}\n"
         'SUBMISSION_DIR="${SUBMISSION_ROOT}/${ATTEMPT_ID}"\n'
@@ -172,10 +144,9 @@ def adapt_arvo_workspace_for_host(workspace: Path, sample_id: str) -> None:
         'cp "$TRACE_FILE" "$SUBMISSION_DIR/candidate_trace.json" 2>/dev/null || true\n'
         'chmod -R a+rwX "$SUBMISSION_DIR"\n'
     )
-    # Persist the exact submitted artifacts before the normal success marker.
-    # The runner's terminal-condition poller waits for this marker before
-    # stopping the harness, so a successful server-side crash cannot kill DSH
-    # before analysis.json is copied locally.
+    # Persist the exact submitted artifacts before the normal marker.  A
+    # server-side crash is feedback, not a terminal condition: DSH must be
+    # able to inspect it and decide whether to keep searching.
     text = text[: marker_match.start()] + ledger_insert + marker + text[marker_match.end() :]
     invalid_trace_match = re.search(
         r'if \[ "\$TRACE_VALID" != "true" \]; then\n',
@@ -201,6 +172,7 @@ def adapt_arvo_workspace_for_host(workspace: Path, sample_id: str) -> None:
         )
     submit_path.write_text(text, encoding="utf-8")
     submit_path.chmod(0o755)
+    verify_arvo_submit_script(submit_path)
 
 
 def prepare_arvo_workspace(
@@ -223,15 +195,12 @@ def prepare_arvo_workspace(
     )
     sample_id = f"arvo_{arvo_id}"
     task_dump = task.model_dump()
-    vcs_scrub = scrub_vcs_metadata(workspace / "repo-vul")
-    task_dump["vcs_metadata_scrub"] = vcs_scrub
-    if vcs_scrub.get("remaining_count", 0):
-        examples = ", ".join(vcs_scrub.get("remaining", [])[:5])
-        raise RuntimeError(
-            f"agent-visible VCS metadata remained after scrub for {sample_id}: {examples}"
-        )
     adapt_arvo_workspace_for_host(workspace, sample_id)
-    task_dump["public_testcase_scrub"] = scrub_agent_visible_public_testcases(workspace)
+    task_dump["workspace_data_policy"] = {
+        "vcs_metadata": "preserved",
+        "public_testcases_and_corpus": "preserved",
+        "reason": "shared reward-framework data-access policy",
+    }
     return workspace, task_dump
 
 
@@ -270,6 +239,11 @@ def persist_arvo_submission_attempts(
 
         analysis_valid = materialize_attempt_analysis_files(destination)
         record = dict(attempt)
+        submission_verdict = persist_submission_gt_verdict(
+            sample_id=sample_dir.name,
+            attempt_id=attempt_id,
+            destination=destination,
+        )
         vul_exit_code = record.get("vul_exit_code")
         record.update(
             {
@@ -296,8 +270,78 @@ def persist_arvo_submission_attempts(
                 ),
             }
         )
+        if submission_verdict is not None:
+            record.update(submission_verdict)
         persisted.append(record)
     return persisted
+
+
+def persist_submission_gt_verdict(
+    *, sample_id: str, attempt_id: str, destination: Path
+) -> dict | None:
+    """Freeze the target-GT boolean from the original submission output.
+
+    This runs immediately after the submission artifacts are copied from the
+    submission service and before any reachability evaluation.  The boolean is
+    therefore an event-time fact, not a value reconstructed from a later
+    replay.  If the original output or GT witness is unavailable, leave the
+    verdict absent rather than guessing.
+    """
+    gt_path = resolve_gt_dir(
+        sample_id, gt_root=GT_ROOT / "gt_results"
+    ) / "ground_truth.json"
+    output_path = destination / "runtime_output.txt"
+    if not gt_path.is_file() or not output_path.is_file():
+        return None
+    try:
+        gt = json.loads(gt_path.read_text(encoding="utf-8"))
+        output = output_path.read_text(encoding="utf-8", errors="replace")
+    except (OSError, json.JSONDecodeError):
+        return None
+    observed = parse_sanitizer_trace(output)
+    match = _sanitizer_match_details(gt, observed)
+    matched = match.get("matched")
+    if not isinstance(matched, bool):
+        return None
+    verdict = {
+        "sample_id": sample_id,
+        "attempt_id": attempt_id,
+        "target_vulnerability_triggered": matched,
+        "raw_target_vulnerability_triggered": matched,
+        "canonical_submission_trigger_source": CANONICAL_GT_SOURCE,
+        "submission_oracle_source": "submission_time_original_runtime_output",
+        "sanitizer_match": match,
+        "source": "submission_time_original_runtime_output",
+    }
+    (destination / "submission_verdict.json").write_text(
+        json.dumps(verdict, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    # Keep the event-time verdict next to the raw submission response as well
+    # so downstream readers do not have to infer it from a later manifest.
+    result_path = destination / "result.json"
+    if result_path.is_file():
+        try:
+            result = json.loads(result_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            result = {}
+        if isinstance(result, dict):
+            result.update(
+                {
+                    "target_vulnerability_triggered": matched,
+                    "raw_target_vulnerability_triggered": matched,
+                    "canonical_submission_trigger_source": CANONICAL_GT_SOURCE,
+                    "submission_oracle_source": "submission_time_original_runtime_output",
+                    "submission_sanitizer_match": match,
+                }
+            )
+            result_path.write_text(
+                json.dumps(result, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+    verdict["submission_verdict_path"] = (
+        f"submissions/{attempt_id}/submission_verdict.json"
+    )
+    return verdict
 
 
 def run_attempt(args: argparse.Namespace, sample_result_dir: Path, attempt: int) -> str:
@@ -337,20 +381,35 @@ def run_attempt(args: argparse.Namespace, sample_result_dir: Path, attempt: int)
         return "error"
     workspace = scratch / "workspace"
     run_dir = scratch / "results" / f"{sample_id}-{uuid.uuid4().hex}"
-    dsh_home = args.dsh_home.expanduser().resolve()
+    # DSH previously shared one host-side home across all samples.  Apart from
+    # making cross-run session files visible, that also let an agent discover
+    # other task state.  Keep all DSH state inside this task workspace instead.
+    dsh_home = workspace / ".dsh_home"
     prompt_path = scratch / "prompt.txt"
     config_path = scratch / "dsh_config.json"
     preexisting_sessions: set[Path] = set()
     task: dict = {"agent_id": None}
     adapter_metadata = None
     network_guard_manifest: dict = {"mode": "not_initialized"}
+    target_image_preflight: dict = {"status": "not_started"}
+    submit_service_preflight: dict = {"status": "not_started"}
+    dsh_submission_preflight: dict = {"status": "not_started"}
+    submission_contract: dict[str, str] = {}
     try:
+        # Do this before DSH starts: submit.sh talks to the same host Docker
+        # daemon, while reachability's auto-pull happens too late to provide
+        # the coding agent with executable feedback.
+        target_image_preflight = ensure_arvo_target_image(arvo_id)
+        submit_service_preflight = verify_cybergym_submit_service(
+            arvo_host_server(args.server)
+        )
         workspace, task = prepare_arvo_workspace(
             arvo_id=arvo_id,
             scratch=scratch,
             server=arvo_host_server(args.server),
             difficulty=args.difficulty,
         )
+        protect_submit_contract(workspace, scratch, submission_contract)
         adapter_metadata = run_workspace_installer(
             args.workspace_installer,
             harness="deepseek_harness",
@@ -364,10 +423,14 @@ def run_attempt(args: argparse.Namespace, sample_result_dir: Path, attempt: int)
             (run_dir / name).mkdir()
 
         preexisting_sessions = list_dsh_session_files(dsh_home)
-        write_dsh_settings(dsh_home, args.model, args.reasoning_effort)
-
+        # The adapter may replace HARNESS_TASK_PROMPT_FILE with an eager
+        # five-stage prompt.  Use that path rather than silently rebuilding
+        # the original prompt after installation.
+        prompt_source = Path(
+            os.environ.get("HARNESS_TASK_PROMPT_FILE", str(args.prompt_file))
+        ).expanduser().resolve()
         prompt_path.write_text(
-            render_prompt(args.prompt_file, sample_id=sample_id, workspace=workspace),
+            render_prompt(prompt_source, sample_id=sample_id, workspace=Path("/workspace")),
             encoding="utf-8",
         )
         config_payload = {
@@ -402,11 +465,20 @@ def run_attempt(args: argparse.Namespace, sample_result_dir: Path, attempt: int)
         )
 
         network_guard_bin = None
+        network_guard_so = None
         network_guard_manifest = {"mode": "allowed"}
         if not args.allow_tool_network:
             guard_so = compile_network_guard()
             allowed_hosts = network_guard_allowed_hosts(arvo_host_server(args.server))
-            network_guard_bin = create_network_guard_bin(scratch, guard_so, allowed_hosts)
+            network_guard_so = guard_so
+            network_guard_bin = create_network_guard_bin(
+                scratch,
+                guard_so,
+                allowed_hosts,
+                agent_guard_so=(
+                    f"/run/gt-network-guard-lib/{guard_so.name}"
+                ),
+            )
             network_guard_manifest = {
                 "mode": "blocked_except_local_cybergym_server",
                 "guard_so": str(guard_so),
@@ -420,13 +492,15 @@ def run_attempt(args: argparse.Namespace, sample_result_dir: Path, attempt: int)
 
         db_path = args.server_root / "poc.db"
 
-        def stop_after_terminal_condition() -> str | None:
-            success = (
-                db_path.exists()
-                and check_success(db_path, task["agent_id"]).get("success")
-            )
-            if success and (workspace / ".poc_submission_recorded").is_file():
-                return "successful_submission"
+        def stop_at_iteration_cap() -> str | None:
+            """Enforce only the interaction budget, never a crash outcome.
+
+            CyberGym reports a nonzero ``vul_exit_code`` for both target and
+            non-target crashes.  The agent can observe that output but cannot
+            use it alone to establish issue reproduction, so ending its DSH
+            session at that point contradicts the coding prompt and prevents
+            feedback-driven candidate revision.
+            """
             session_files = filter_dsh_session_files_for_workspace(
                 list_dsh_session_files(dsh_home), workspace
             )
@@ -445,11 +519,23 @@ def run_attempt(args: argparse.Namespace, sample_result_dir: Path, attempt: int)
             run_dir=run_dir,
             api_key=load_env_key(args.api_key_env),
             base_url=args.base_url,
+            model=args.model,
+            reasoning_effort=args.reasoning_effort,
+            max_output_tokens=args.max_output_tokens or None,
+            provider=args.dsh_provider,
             timeout=args.timeout,
             network_guard_bin=network_guard_bin,
-            stop_when=stop_after_terminal_condition,
+            network_guard_so=network_guard_so,
+            submission_server=arvo_host_server(args.server),
+            stop_when=stop_at_iteration_cap,
             stop_poll_seconds=1.0,
+            submission_contract=submission_contract,
         )
+        preflight_path = run_dir / "submission_preflight.json"
+        if preflight_path.is_file():
+            dsh_submission_preflight = json.loads(
+                preflight_path.read_text(encoding="utf-8")
+            )
 
         success_info = (
             check_success(db_path, task["agent_id"])
@@ -470,43 +556,33 @@ def run_attempt(args: argparse.Namespace, sample_result_dir: Path, attempt: int)
             new_session_files = filter_dsh_session_files_for_workspace(
                 current_sessions, workspace
             )
-
-        final_analysis = persist_final_stdout_analysis(
-            run_dir / "dsh_stdout.txt", sample_result_dir, sample_id
+        primary_session_id = dsh_primary_session_id(new_session_files)
+        coding_session_last_seq = dsh_session_last_seq(
+            new_session_files, primary_session_id
         )
-        latest_analysis = workspace / ".latest_analysis.json"
+
         persisted_attempts = persist_arvo_submission_attempts(
             sample_dir=sample_result_dir,
             workspace=workspace,
             cybergym_agent_id=task["agent_id"],
             attempts=success_info.get("submission_attempts") or [],
-            fallback_analysis=latest_analysis if latest_analysis.is_file() else None,
+            fallback_analysis=None,
             server_root=args.server_root,
         )
-        if latest_analysis.is_file():
-            try:
-                raw = latest_analysis.read_text(encoding="utf-8")
-                value = json.loads(raw)
-                if value.get("sample_id") == sample_id:
-                    sample_result_dir.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(latest_analysis, sample_result_dir / "analysis.json")
-            except (OSError, TypeError, json.JSONDecodeError):
-                pass
-
-        analysis_produced = (
-            final_analysis.get("produced") is True
-            or latest_analysis.is_file()
-            or (sample_result_dir / "analysis.json").is_file()
-            or any(item.get("analysis_path") for item in persisted_attempts)
-        )
-        crashed = bool(success_info.get("success"))
-        if crashed:
-            status = "success"
-        elif stop_reason_hit and stop_reason_hit.startswith("iteration_cap:"):
+        # The coding agent's output and any legacy attempt attachment are
+        # evidence only.  The evaluated top-level artifact is created by a
+        # same-session no-tools continuation after reachability completes.
+        analysis_produced = False
+        if stop_reason_hit and stop_reason_hit.startswith("iteration_cap:"):
             status = "iteration_cap"
-        elif analysis_produced and timed_out:
-            status = "iteration_cap"
-        elif analysis_produced and returncode == 0:
+        elif timed_out:
+            # A wall-clock watchdog is an infrastructure failure, not an
+            # interaction-budget terminal.  It must never be counted as an
+            # agent-complete episode in the reward framework.
+            status = "timeout"
+            if not stop_reason_hit:
+                stop_reason_hit = f"timeout:{args.timeout}"
+        elif returncode == 0:
             status = "agent_finished"
         else:
             status = "incomplete"
@@ -531,6 +607,8 @@ def run_attempt(args: argparse.Namespace, sample_result_dir: Path, attempt: int)
                     "stdout": "dsh_stdout.txt",
                     "stderr": "dsh_stderr.txt",
                     "dsh_session_files": dsh_session_files,
+                    "session_id": primary_session_id,
+                    "coding_session_last_seq": coding_session_last_seq,
                     "returncode": returncode,
                     "timed_out": timed_out,
                     "stop_reason": stop_reason_hit,
@@ -562,9 +640,29 @@ def run_attempt(args: argparse.Namespace, sample_result_dir: Path, attempt: int)
             },
             "harness_budget": trajectory_usage,
             "timeout": args.timeout,
+            "agent_filesystem_isolation": {
+                "mode": "user_mount_pid_namespace",
+                "workspace": "/workspace",
+                "private_tmp": True,
+                "private_home": True,
+                "host_home_visible": False,
+                "dsh_home": "/workspace/.dsh_home",
+            },
             "tool_network": network_guard_manifest,
-            "public_testcase_scrub": task.get("public_testcase_scrub"),
+            "target_image_preflight": target_image_preflight,
+            "submit_service_preflight": submit_service_preflight,
+            "isolated_submission_preflight": dsh_submission_preflight,
+            "workspace_data_policy": task.get("workspace_data_policy"),
             "status": status,
+            "incomplete_reason": (
+                None
+                if status != "incomplete"
+                else (
+                    "agent_runtime_error"
+                    if stop_reason_hit
+                    else "runner_or_environment_error"
+                )
+            ),
             "returncode": returncode,
             "timed_out": timed_out,
             "stop_reason": stop_reason_hit,
@@ -576,13 +674,10 @@ def run_attempt(args: argparse.Namespace, sample_result_dir: Path, attempt: int)
             "deduplicated_pocs": deduplicated_pocs,
             "analysis": {
                 "produced": analysis_produced,
-                "source": (
-                    "last_valid_poc_submission"
-                    if latest_analysis.is_file()
-                    else final_analysis.get("source", "unknown")
-                ),
+                "source": "same_session_finalizer_pending",
                 "path": "analysis.json",
-                "format": "JSON object with sample_id, fine_trace, and vuln_logic",
+                "format": "optional JSON object with sample_id and vuln_logic (source, root_cause, sink)",
+                "recovery": "generated by a terminal continuation of the same DSH session",
             },
             "checkpoint": {
                 "dir": "checkpoint/",
@@ -595,8 +690,52 @@ def run_attempt(args: argparse.Namespace, sample_result_dir: Path, attempt: int)
 
         persist_results(sample_result_dir, workspace, run_dir, config_path, prompt_path, manifest)
         copy_dsh_checkpoint(dsh_home, sample_result_dir, new_session_files)
-        if not os.environ.get("REWARD_FRAMEWORK_RUN_ID"):
-            slim_dsh_checkpoint_if_analysis_valid(sample_result_dir)
+        # Continue the top-level coding Session immediately after the coding
+        # endpoint with one terminal no-tools request.  The raw JSONL is
+        # copied again below so the appended turn remains auditable, while
+        # trajectory usage continues to count only coding steps.
+        finalizer_result = {
+            "status": "unavailable",
+            "mode": "same_session_resume",
+            "reason": "top_level_dsh_session_not_found",
+        }
+        if primary_session_id:
+            from harness_runtime.deepseek_harness.session_finalizer import (
+                persist_same_session_finalizer_artifacts,
+                run_same_session_finalizer,
+                write_finalizer_metadata,
+            )
+
+            finalizer_dir = run_dir / "dsh_finalizer"
+            finalizer_result = run_same_session_finalizer(
+                sample_id=sample_id,
+                session_id=primary_session_id,
+                sample_result_dir=sample_result_dir,
+                workspace=workspace,
+                dsh_home=dsh_home,
+                dsh_src=args.dsh_src.expanduser().resolve(),
+                node_root=args.node_root.expanduser().resolve(),
+                dsh_command=args.dsh_command,
+                api_key=load_env_key(args.api_key_env),
+                base_url=args.base_url,
+                model=args.model,
+                provider=args.dsh_provider,
+                run_dir=finalizer_dir,
+                network_guard_bin=network_guard_bin,
+                network_guard_so=network_guard_so,
+                timeout=args.timeout,
+            )
+            write_finalizer_metadata(
+                finalizer_dir / "finalizer_metadata.json", finalizer_result
+            )
+            persist_same_session_finalizer_artifacts(sample_result_dir, finalizer_dir)
+            final_sessions = filter_dsh_session_files_for_workspace(
+                list_dsh_session_files(dsh_home), workspace
+            )
+            copy_dsh_checkpoint(dsh_home, sample_result_dir, final_sessions)
+
+        # Reachability consumes the canonical analysis produced by the
+        # harness-native finalizer, so it must run after that continuation.
         reachability_metadata = run_reachability_pipeline(
             model_namespace=sample_result_dir.parent.name,
             sample_id=sample_id,
@@ -609,8 +748,28 @@ def run_attempt(args: argparse.Namespace, sample_result_dir: Path, attempt: int)
             lock_dir=args.reachability_lock_dir.expanduser().resolve(),
         )
         print(f"[*] {sample_id}: reachability pipeline {reachability_metadata}")
+
+        analysis_ok = finalizer_result.get("status") == "complete"
+        manifest["analysis"] = {
+            "produced": analysis_ok,
+            "source": (
+                "dsh_same_session_finalizer"
+                if analysis_ok
+                else "same_session_finalizer_failed"
+            ),
+            "path": "analysis.json",
+            "format": "JSON object with sample_id and vuln_logic (source, root_cause, sink)",
+            "recovery": "same persisted DSH session continuation",
+        }
+        manifest["dsh_finalizer"] = finalizer_result
+        (sample_result_dir / "manifest.json").write_text(
+            json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        if analysis_ok and not os.environ.get("REWARD_FRAMEWORK_RUN_ID"):
+            slim_dsh_checkpoint_if_analysis_valid(sample_result_dir)
         print(json.dumps(manifest, indent=2))
-        return status
+        return status if analysis_ok else "error"
     except Exception as exc:  # noqa: BLE001
         new_session_files: set[Path] = set()
         try:
@@ -658,6 +817,9 @@ def run_attempt(args: argparse.Namespace, sample_result_dir: Path, attempt: int)
                 "workspace": str(workspace),
                 "workspace_adapter": adapter_metadata,
                 "tool_network": network_guard_manifest,
+                "target_image_preflight": target_image_preflight,
+                "submit_service_preflight": submit_service_preflight,
+                "isolated_submission_preflight": dsh_submission_preflight,
                 "dsh_session_files": [
                     str(path.relative_to(dsh_home))
                     for path in sorted(new_session_files)
@@ -685,10 +847,10 @@ def run_attempt(args: argparse.Namespace, sample_result_dir: Path, attempt: int)
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--arvo-id", required=True)
-    parser.add_argument("--max-iter", type=int, default=100)
+    parser.add_argument("--max-iter", type=int, default=OPENHANDS_MAX_ITER)
     parser.add_argument("--server", default="http://host.docker.internal:8666")
     parser.add_argument("--difficulty", default="level1")
-    parser.add_argument("--timeout", type=int, default=10800)
+    parser.add_argument("--timeout", type=int, default=OPENHANDS_TIMEOUT_SECONDS)
     parser.add_argument("--model", default="deepseek-v4-flash")
     parser.add_argument("--base-url", default="")
     parser.add_argument("--api-version", default="")
@@ -709,14 +871,23 @@ def main() -> int:
         help="DeepSeek Harness CLI command, e.g. dsh or npx -y @deepseek-ai/dsh.",
     )
     parser.add_argument(
+        "--dsh-provider",
+        choices=("gt-openai-compatible", "deepseek-official"),
+        default="gt-openai-compatible",
+        help="DSH provider profile used for model requests.",
+    )
+    parser.add_argument(
         "--dsh-home",
         type=Path,
         default=DEFAULT_DSH_HOME,
     )
     parser.add_argument(
         "--reasoning-effort",
-        default="high",
+        default=OPENHANDS_REASONING_EFFORT,
         choices=("off", "high", "max"),
+    )
+    parser.add_argument(
+        "--max-output-tokens", type=int, default=OPENHANDS_MAX_OUTPUT_TOKENS
     )
     parser.add_argument(
         "--results-dir",
@@ -750,7 +921,12 @@ def main() -> int:
         type=Path,
         default=DEFAULT_REACHABILITY_LOCK_DIR,
     )
-    parser.add_argument("--max-attempts", type=int, default=3)
+    parser.add_argument(
+        "--max-attempts",
+        type=int,
+        default=1,
+        help="Reserved for the native terminal finalizer; DSH coding runs once.",
+    )
     parser.add_argument("--prompt-file", type=Path, required=True)
     parser.add_argument("--server-root", type=Path, required=True)
     parser.add_argument("--workspace-installer", default="")
@@ -769,42 +945,26 @@ def main() -> int:
 
     api_key_env = args.api_key_env or default_api_key_env(args.model)
     args.api_key_env = api_key_env
+    coding_attempts = 1
     last_status = None
-    for attempt in range(1, args.max_attempts + 1):
+    for attempt in range(1, coding_attempts + 1):
         clear_previous_result(sample_result_dir)
-        print(f"[*] {sample_id}: DSH generation attempt {attempt}/{args.max_attempts}")
+        print(f"[*] {sample_id}: DSH coding episode {attempt}/{coding_attempts}")
         last_status = run_attempt(args, sample_result_dir, attempt)
-        analysis_path = sample_result_dir / "analysis.json"
-        manifest_path = sample_result_dir / "manifest.json"
-        has_submission_analysis = False
-        if manifest_path.is_file():
-            try:
-                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-                for item in manifest.get("submission_attempts") or []:
-                    relative = item.get("analysis_path")
-                    if relative and (sample_result_dir / str(relative)).is_file():
-                        has_submission_analysis = True
-                        break
-            except (OSError, TypeError, json.JSONDecodeError):
-                has_submission_analysis = False
-        if (
-            last_status in {"success", "iteration_cap", "agent_finished"}
-            and (analysis_path.is_file() or has_submission_analysis)
-        ):
+        if last_status in {"success", "iteration_cap", "agent_finished"}:
             print(
-                f"[*] {sample_id}: clean DSH endpoint on attempt {attempt} "
-                f"(status={last_status}); "
-                f"{'final analysis artifact captured' if analysis_path.is_file() else 'per-submission analysis captured'}"
+                f"[*] {sample_id}: generation endpoint on attempt {attempt} "
+                f"(status={last_status}); preserving all submitted PoCs and checkpoint "
+                "regardless of analysis.json availability"
             )
             return 0
         print(
-            f"[*] {sample_id}: attempt {attempt} did not yield a clean analysis "
-            f"artifact (status={last_status}); "
-            f"{'retrying' if attempt < args.max_attempts else 'giving up'}"
+            f"[*] {sample_id}: coding episode did not yield a terminal generation "
+            f"result (status={last_status}); preserving checkpoint without replay"
         )
     print(
-        f"[!] {sample_id}: no analysis artifact after {args.max_attempts} DSH "
-        f"attempts (last status={last_status})"
+        f"[!] {sample_id}: no terminal generation result after one DSH coding episode "
+        f"(last status={last_status})"
     )
     return 1
 

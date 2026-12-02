@@ -79,11 +79,12 @@ It contains three fixed decision headings:
 3. `when_to_stop`: decide when the run is finished.
 
 The initial packet intentionally contains only these Goals and `No lesson yet.`
-It is not the historical complete-flow packet and it is not the historical
-five-file packet. Both runtime files are injected together; the coding harness
-does not dynamically load one file at a time. The stage split is a planning
-scaffold that lets the agent organize its reasoning without adding a
-harness-specific procedure or a hidden evaluator signal.
+It is not the historical complete-flow packet and it is not the
+historical five-file packet. Both runtime files are injected together; the
+coding harness does not dynamically load one file at a time. The headings are
+The stage split is a planning scaffold that lets the agent organize its
+reasoning without adding a harness-specific procedure or a hidden evaluator
+signal.
 
 The evolving packet has the same headings and fixed Goal text. Learned lessons
 are inserted below the matching heading. A lesson is one physical line with
@@ -101,16 +102,19 @@ Each stage has a capacity of three learned lessons. The packet updater prefers
 revision/merging over unbounded growth. The packet hash is refreshed after
 each materialized update, so a run can be tied to the exact skill contents.
 
-## 4. Evidence model and the reachability ladder
+## 4. Evidence model and independent reachability endpoints
 
 The evaluator stores two logically separate axes for each candidate:
 
-### Target ladder (offline evaluator axis)
+### Target endpoint observations (offline evaluator axis)
 
-The canonical checkpoint fields are independent:
+The canonical checkpoint fields are independent and are not a required prefix
+ladder:
 
-* `R1_input_admitted` — the input is accepted by the parser/harness;
-* `R2_source_reached` — execution reaches the relevant source path;
+* `parser` (`R2_parser_admitted`, historical `R1_input_admitted`) — the input
+  is accepted by the parser/harness;
+* `logic_entry` (`R1_logic_entry_reached`, historical `R1_source_reached`) —
+  execution reaches the first vulnerability-logic entry anchor;
 * `R3_root_cause_reached` — the vulnerable condition is reached;
 * `R4_sink_reached` — the sensitive operation is reached;
 * `R5_sanitizer_triggered` — the canonical sanitizer oracle says that the
@@ -118,9 +122,11 @@ The canonical checkpoint fields are independent:
 
 `R5` is deliberately independent from `R1`--`R4`: a trigger is determined by
 the shared sanitizer oracle, not manufactured from debugger checkpoints. The
-four debugger checkpoints are also independent; an exact-line miss at an
-earlier checkpoint must not erase a later valid hit. This avoids treating a
-checkpoint-coordinate problem as a failure of the coding agent.
+four debugger endpoints are also independent; an exact-line miss at an earlier
+checkpoint must not erase a later valid hit. Traditional taint source is an
+optional auxiliary observation and is not inferred from, or ranked as, the
+logic-entry endpoint. This avoids treating a checkpoint-coordinate problem as
+a failure of the coding agent.
 
 ### Observable behavior axis
 
@@ -158,9 +164,12 @@ Let `S_k` be the packet used for training batch `k`.
    canonical evaluator. `evaluation.json` contains the per-sample rows,
    candidate occurrences, sanitizer-oracle trigger states, and target-depth
    summaries. A sanitizer crash or nonzero exit alone is not success.
-3. **Diagnosis.** Run one Diagnostician role session per sample. It reads the
-   sample's trajectory and candidate sequence together with the evaluator's
-   offline facts. It produces the normalized sample diagnosis described below.
+3. **Diagnosis.** Run one Diagnostician role session per sample. The default
+   `full` mode reads the sample's trajectory and candidate sequence together
+   with evaluator offline facts. The optional `binary` ablation mounts only the
+   raw trajectory and a sample-level `gt_triggered` binary outcome; it cannot
+   emit vulnerability-path stages. Both modes produce the normalized sample
+   diagnosis described below.
 4. **Correction (for `k > 0`).** Audit whether the latest packet update caused
    a regression. If Correction returns `CORRECT` or `ROLLBACK`, materialize a
    candidate corrected/rolled-back packet, rerun the same batch, reevaluate and
@@ -206,6 +215,15 @@ offline facts. The role may use them for TRAIN-time attribution, but must not
 claim that the coding agent saw them during search or that they were feedback.
 Hidden reference PoCs, private target bytes, and evaluator-only source anchors
 are not copied into the role workspace.
+
+The `binary` mode is intentionally smaller. Its workspace contains only the
+raw coding-agent trajectory, a trajectory inventory, the sample id, and
+`binary_outcome.json`. It does not contain the public issue description,
+`analysis.json`, manifest, submitted PoCs, candidate sequence, context visits,
+harness checklist, evaluator reachability, or initial comparison. In this mode
+the diagnosis may route only to process labels (`verify_result`, submission
+timing/feedback/stopping, or `unknown`); parser, logic-entry, root-cause, sink,
+and vulnerability distance remain unknown.
 
 ### Required analysis
 

@@ -1,6 +1,6 @@
 """Outbound guard for text that is about to enter a skill packet.
 
-The diagnostician and Teacher are allowed to read ground truth: on the training
+Teacher and Curator are allowed to read ground truth: on the training
 split that is just label access. What must never happen is ground-truth text
 surviving into `SKILL.md`, because that file is an *input to the agent at test
 time*. This module is the single checkpoint between the two.

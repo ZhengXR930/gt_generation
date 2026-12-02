@@ -168,6 +168,12 @@ if [[ -n "${GT_CODEX_PROVIDER_ID:-}" ]]; then
   fi
 fi
 if [[ -n "${GT_AGENT_MODEL:-}" ]]; then
+  case "$GT_AGENT_MODEL" in
+    gpt-5.4|gpt-5.4-*)
+      echo "retired Codex model '$GT_AGENT_MODEL'; use gpt-5.6-luna or another current configured model" >&2
+      exit 2
+      ;;
+  esac
   CODEX_ARGS+=(-m "$GT_AGENT_MODEL")
 fi
 if [[ -n "${GT_AGENT_REASONING_EFFORT:-}" ]]; then

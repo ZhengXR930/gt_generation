@@ -6,17 +6,23 @@ wording is deliberately handled later by the constrained questioning agent.
 from __future__ import annotations
 
 import argparse
+import ast
 from datetime import datetime, timezone
 import hashlib
 import importlib.util
 import json
 import operator
+import os
 import re
+import shlex
 import sys
 from pathlib import Path
 from typing import Any
 
-from evaluator.field_bindings import binding_expr
+from evaluator.field_bindings import (
+    binding_expr,
+    effective_bindings,
+)
 
 
 _CASE_RE = re.compile(r"^CASE name=(\S+) rc=(-?\d+) result=(\S+)$")
@@ -28,10 +34,96 @@ _OPS = {
     "le": operator.le,
     "gt": operator.gt,
     "ge": operator.ge,
+    "in": lambda left, right: left in right,
+    "not_in": lambda left, right: left not in right,
+    "within": lambda left, right: _within(left, right),
+    "not_within": lambda left, right: not _within(left, right),
+    "unsafe_call": lambda left, right: left != right,
+    "unsafe_pattern": lambda left, right: left != right,
+    "calls": lambda left, right: _truthy_observation(left),
+    # A guarded action is only observed when both the protected action and its
+    # guard condition are present. Checking the condition alone would turn a
+    # missing guard into a false positive.
+    "guarded_by": lambda left, right: (
+        _truthy_observation(left) and _truthy_observation(right)
+    ),
+    "returns": lambda left, right: _outcome_is(left, "return"),
+    "raises": lambda left, right: _outcome_is(left, "raise"),
+    "matches": lambda left, right: _matches(left, right),
+    "not_matches": lambda left, right: not _matches(left, right),
+    "freed": lambda left, right: _state_is(left, "freed"),
+    "uninitialized": lambda left, right: _state_is(left, "uninitialized"),
+    "alive": lambda left, right: _state_is(left, "alive"),
 }
 _FIXED_GUARD_STATUSES = {"guarded", "avoided"}
-_SYMBOLS = {"eq": "==", "ne": "!=", "lt": "<", "le": "<=", "gt": ">", "ge": ">="}
+_SYMBOLS = {
+    "eq": "==", "ne": "!=", "lt": "<", "le": "<=", "gt": ">", "ge": ">=",
+    "in": "in", "not_in": "not in", "within": "within",
+    "not_within": "not within", "unsafe_call": "unsafe_call",
+    "unsafe_pattern": "unsafe_pattern",
+    "calls": "calls", "guarded_by": "guarded by", "returns": "returns",
+    "raises": "raises", "matches": "matches", "not_matches": "not matches",
+    "freed": "freed", "uninitialized": "uninitialized", "alive": "alive",
+}
+_UNARY_OPS = {"calls", "returns", "raises", "freed", "uninitialized", "alive"}
 _MISSING = object()
+
+
+def _state_is(value: Any, state: str) -> bool:
+    if isinstance(value, str):
+        return value.strip().casefold() in {state, f"{state}=true", "true"}
+    return bool(value)
+
+
+def _truthy_observation(value: Any) -> bool:
+    """Interpret a runtime observation without treating prose as a predicate."""
+    if isinstance(value, str):
+        normalized = value.strip().casefold()
+        if normalized in {
+            "", "false", "0", "none", "null", "missing", "absent", "not_called"
+        }:
+            return False
+    return bool(value)
+
+
+def _outcome_is(value: Any, outcome: str) -> bool:
+    if isinstance(value, str):
+        normalized = value.strip().casefold()
+        return normalized == outcome or normalized.startswith(outcome + ":")
+    if isinstance(value, dict):
+        return bool(value.get(outcome) or value.get(outcome + "d"))
+    return False
+
+
+def _matches(left: Any, right: Any) -> bool:
+    try:
+        pattern = str(right)
+        # Relation operands may carry a source-level Python regex literal
+        # (including the raw-string prefix) rather than an already evaluated
+        # runtime string.  Decode only literal syntax; never evaluate code.
+        try:
+            literal = ast.literal_eval(pattern)
+        except (SyntaxError, ValueError):
+            literal = None
+        if isinstance(literal, str):
+            pattern = literal
+        return re.search(pattern, str(left)) is not None
+    except (re.error, TypeError):
+        return False
+
+
+def _within(left: Any, right: Any) -> bool:
+    if isinstance(left, str) and isinstance(right, str):
+        try:
+            left_path = os.path.abspath(left)
+            right_path = os.path.abspath(right)
+            return os.path.commonpath([left_path, right_path]) == right_path
+        except (OSError, ValueError):
+            return left in right
+    try:
+        return left in right
+    except TypeError:
+        return False
 # MSAN prints the poison boundary as e.g.
 #   Uninitialized bytes in __interceptor_memcmp at offset 2 inside [0x7ffc.., 7)
 # offset N => bytes 0..N-1 of the read are defined, byte N is the first poisoned
@@ -104,12 +196,28 @@ def validate_frozen_spec(spec: dict[str, Any]) -> None:
         )
         if assertion.get("kind") not in allowed_kinds:
             raise ValueError(f"invalid assertion kind: {assertion.get('kind')!r}")
+        if "expected" in assertion:
+            raise ValueError(
+                f"assertion {assertion_id} must not contain expected; "
+                "the evaluator derives the expected outcome from the assertion role"
+            )
+        observation_side = assertion.get("side", "vulnerable")
+        if observation_side not in {"vulnerable", "fixed"}:
+            raise ValueError(
+                f"assertion {assertion_id} has invalid side {observation_side!r}; "
+                "use vulnerable or fixed"
+            )
         check = assertion.get("check")
         if not isinstance(check, list) or len(check) != 3 or check[0] not in _OPS:
             raise ValueError(f"invalid check for {assertion_id}: {check!r}")
+        if check[0] in _UNARY_OPS and check[2] is not None:
+            raise ValueError(f"unary assertion {assertion_id} must use right=null")
+        if check[0] not in _UNARY_OPS and check[2] is None:
+            raise ValueError(f"binary assertion {assertion_id} cannot use right=null")
+        reasoning_operands = check[1:2] if check[0] in _UNARY_OPS else check[1:]
         if assertion.get("kind") in {"observed", "transition"} and not all(
             isinstance(operand, str) and operand.startswith("$")
-            for operand in check[1:]
+            for operand in reasoning_operands
         ):
             raise ValueError(
                 f"{assertion.get('kind')} assertion {assertion_id} must relate two source-derived "
@@ -119,7 +227,7 @@ def validate_frozen_spec(spec: dict[str, Any]) -> None:
             raise ValueError(f"assertion {assertion_id} is missing at")
         if assertion.get("kind") == "observed":
             target_prefix = f"${assertion['at']}."
-            operands = check[1:]
+            operands = check[1:2] if check[0] in _UNARY_OPS else check[1:]
             if not all(
                 isinstance(operand, str) and operand.startswith(target_prefix)
                 for operand in operands
@@ -132,6 +240,11 @@ def validate_frozen_spec(spec: dict[str, Any]) -> None:
         if assertion.get("kind") == "transition" and not assertion.get("from"):
             raise ValueError(f"transition assertion {assertion_id} is missing from")
         if assertion.get("kind") == "transition":
+            if check[0] in _UNARY_OPS:
+                raise ValueError(
+                    f"transition assertion {assertion_id} cannot use unary operator "
+                    f"{check[0]!r}; use an observed assertion at the target event"
+                )
             source_prefix = f"${assertion['from']}."
             target_prefix = f"${assertion['at']}."
             operands = check[1:]
@@ -197,10 +310,13 @@ def validate_invariant_bindings(
     criterion = verified_invariants.get("root_cause_criterion")
     sections = [("node", item) for item in nodes] + [("edge", item) for item in edges]
     section_by_id: dict[str, str] = {}
+    node_by_id: dict[str, dict[str, Any]] = {}
+    edge_by_id: dict[str, dict[str, Any]] = {}
     if "refuted" in verified_invariants:
         errors.append("verified_invariants.json must not contain a refuted section")
     for section, item in sections:
         invariant_id = str(item.get("invariant_id") or "").strip()
+        role = item.get("role")
         verified_flag = item.get("verified", True)
         if verified_flag is not True:
             if item.get("verification_status") != "omitted_not_runtime_verified":
@@ -219,9 +335,59 @@ def validate_invariant_bindings(
         else:
             selected.add(invariant_id)
             section_by_id[invariant_id] = section
+            if section == "node":
+                node_by_id[invariant_id] = item
+            else:
+                edge_by_id[invariant_id] = item
         if not item.get("operands"):
             errors.append(f"{section} invariant {invariant_id or '<missing>'} missing operands")
-        if not isinstance(item.get("relation"), dict):
+        else:
+            for operand_index, operand in enumerate(item.get("operands", [])):
+                if not isinstance(operand, dict):
+                    continue
+                expr = str(
+                    operand.get("expr")
+                    or operand.get("source_expr")
+                    or operand.get("source")
+                    or ""
+                ).strip()
+                if not expr:
+                    errors.append(
+                        f"{section} invariant {invariant_id or '<missing>'} "
+                        f"operands[{operand_index}] has no source expr"
+                    )
+                if operand.get("field") and not (
+                    operand.get("event")
+                    or item.get("event")
+                    or role
+                ):
+                    errors.append(
+                        f"{section} invariant {invariant_id or '<missing>'} "
+                        f"operands[{operand_index}] has field without event"
+                    )
+        relation = item.get("relation")
+        # source, parser, logic_entry, and sink are canonical
+        # location/operand anchors.  Parser admission is an observed event;
+        # it does not need a fabricated scalar relation when the parser's
+        # semantics are represented by the event itself.
+        # relevant_path_reached is accepted only while reading historical
+        # packages. A root-cause node is the only scored node that may carry a
+        # semantic relation, and it may be null for non-scalar obligations.
+        relation_optional = role in {
+            "source",
+            "parser",
+            "logic_entry",
+            "sink",
+            "relevant_path_reached",
+        }
+        if not relation_optional and (
+            "relation" not in item
+            or relation is not None
+            and (
+                not isinstance(relation, dict)
+                or not all(field in relation for field in ("op", "left", "right"))
+            )
+        ):
             errors.append(f"{section} invariant {invariant_id or '<missing>'} missing relation")
 
     node_ids = {
@@ -251,7 +417,40 @@ def validate_invariant_bindings(
             str(invariant_id) for invariant_id in assertion.get("invariants", [])
         }
         assertion_edges = sorted(assertion_invariants & edge_ids)
+        assertion_nodes = sorted(assertion_invariants & set(node_by_id))
+        expected_roles = {
+            "source": "observed",
+            "parser": "observed",
+            "logic_entry": "observed",
+            "sink": "observed",
+            "relevant_path_reached": "observed",
+            "root_cause": "required",
+        }
+        checkpoint_nodes = [
+            invariant_id
+            for invariant_id in assertion_nodes
+            if str(node_by_id[invariant_id].get("role") or "") in expected_roles
+        ]
+        kind = assertion.get("kind")
+        if kind in {"observed", "required"}:
+            for invariant_id in assertion_nodes:
+                role = str(node_by_id[invariant_id].get("role") or "")
+                expected_kind = expected_roles.get(role)
+                if expected_kind and kind != expected_kind:
+                    errors.append(
+                        f"assertion {assertion_id} has kind={kind!r} for "
+                        f"{role} invariant {invariant_id}; expected {expected_kind!r}"
+                    )
         if assertion.get("kind") == "transition":
+            if checkpoint_nodes:
+                errors.append(
+                    f"transition assertion {assertion_id} cannot cover checkpoint "
+                    "nodes; bind it to exactly one invariant edge"
+                )
+            if not assertion_edges:
+                errors.append(
+                    f"transition assertion {assertion_id} must cover one invariant edge"
+                )
             if assertion_edges and len(assertion_edges) != 1:
                 errors.append(
                     f"transition assertion {assertion_id} must cover exactly one edge; "
@@ -259,6 +458,14 @@ def validate_invariant_bindings(
                 )
             elif assertion_edges:
                 edge_transition_coverage[assertion_edges[0]].append(str(assertion_id))
+                # `from`/`at` are concrete runtime event IDs, not the coarse
+                # invariant roles. A parser invariant may be covered by an
+                # event named `parser_admitted`, and a source invariant by
+                # `source_read`; the role-to-kind policy above remains the
+                # normative check. The frozen spec separately verifies that
+                # these concrete IDs are present in assertion fields and that
+                # the transition relates one source-derived field from each
+                # endpoint.
         elif assertion_edges:
             errors.append(
                 f"non-transition assertion {assertion_id} cannot cover edges: "
@@ -273,15 +480,24 @@ def validate_invariant_bindings(
                     )
             else:
                 covered.add(invariant_id)
+    # Source and logic-entry nodes are taint/reachability anchors, not safety
+    # obligations. Historical relevant_path_reached nodes are read-only
+    # compatibility. These nodes do not require a synthetic
+    # eq(x,x) relation or a required assertion merely to remain in the
+    # verified graph.  Root cause and intermediate transition nodes still do.
     source_identity_nodes = {
         str(node.get("invariant_id"))
         for node in nodes
-        if node.get("role") == "source"
-        and isinstance(node.get("relation"), dict)
-        and node["relation"].get("op") == "same_object"
+        if node.get("role") in {"source", "logic_entry", "relevant_path_reached"}
     }
     for invariant_id in sorted(selected - covered - source_identity_nodes):
         errors.append(f"invariant {invariant_id} has no assertion")
+    for invariant_id, node in sorted(node_by_id.items()):
+        role = str(node.get("role") or "")
+        if role in {"source", "parser", "logic_entry", "root_cause", "sink"} and invariant_id not in covered:
+            errors.append(
+                f"{role} invariant {invariant_id} has no role-consistent assertion"
+            )
 
     if not isinstance(criterion, dict) or not str(criterion.get("invariant_id") or "").strip():
         errors.append(
@@ -329,6 +545,10 @@ def validate_invariant_bindings(
 # and therefore never need a field_bindings entry -- mirrors the downstream
 # probe builder's literal set so this gate stays consistent with it.
 _LITERAL_FIELD_SUFFIXES = {"null_literal", "zero_literal", "true_literal", "false_literal"}
+# These are event metadata emitted by the probe, not source-valued operands.
+# Their names are intentionally stable runtime aliases and must not require a
+# separate source-expression binding.
+_STRUCTURAL_EVENT_FIELDS = {"event", "event_copy"}
 
 
 def validate_binding_coverage(
@@ -388,6 +608,8 @@ def validate_binding_coverage(
     for operand, default_event in sorted(
         referenced_operands, key=lambda item: (item[0], item[1] or "")
     ):
+        if operand.rsplit(".", 1)[-1] in _STRUCTURAL_EVENT_FIELDS:
+            continue
         if operand.rsplit(".", 1)[-1] in _LITERAL_FIELD_SUFFIXES:
             continue
         contextual_operand = (
@@ -418,6 +640,17 @@ def _load_map_file(path: Path | None, key: str) -> dict[str, Any]:
     return data.get(key, {}) if isinstance(data, dict) else {}
 
 
+def _load_effective_bindings(
+    invariants: dict[str, Any] | None,
+    path: Path | None,
+) -> dict[str, Any]:
+    """Load invariant-authoritative bindings with a legacy fallback."""
+    legacy: dict[str, Any] = {}
+    if path and path.exists():
+        legacy = json.loads(path.read_text(encoding="utf-8"))
+    return effective_bindings(invariants or {}, legacy).get("bindings", {})
+
+
 def parse_trace_matrix(text: str) -> dict[str, dict[str, Any]]:
     cases: dict[str, dict[str, Any]] = {}
     current: dict[str, Any] | None = None
@@ -444,7 +677,12 @@ def parse_trace_matrix(text: str) -> dict[str, dict[str, Any]]:
 
 def _parse_fields(raw: str) -> dict[str, Any]:
     fields: dict[str, Any] = {}
-    for token in raw.split():
+    try:
+        tokens = shlex.split(raw, posix=True)
+    except ValueError:
+        # Preserve the old tolerant parser for a malformed hand-written event.
+        tokens = raw.split()
+    for token in tokens:
         if "=" not in token:
             continue
         key, value = token.split("=", 1)
@@ -454,7 +692,21 @@ def _parse_fields(raw: str) -> dict[str, Any]:
         try:
             fields[key] = int(value, 0)
         except ValueError:
-            fields[key] = value
+            # Manual relation evidence may carry a JSON scalar/list without
+            # whitespace (for example ["http","https"]). Decode it so
+            # membership/path relations are evaluated on runtime-shaped values,
+            # not on a serialized placeholder string.
+            try:
+                decoded = json.loads(value)
+            except (TypeError, json.JSONDecodeError):
+                decoded = _MISSING
+                # shlex removes quotes inside a compact JSON list. Recover
+                # simple list-shaped evidence such as [http,https,mailto]
+                # without treating arbitrary source text as executable code.
+                if value.startswith("[") and value.endswith("]"):
+                    body = value[1:-1]
+                    decoded = [part.strip().strip("'\"") for part in body.split(",")]
+            fields[key] = value if decoded is _MISSING else decoded
     return fields
 
 
@@ -515,10 +767,12 @@ def _protected_event_after_target(
 def _transition_event_pair(
     case: dict[str, Any], source_point: str, target_point: str
 ) -> tuple[tuple[int, dict[str, Any]], tuple[int, dict[str, Any]]] | None:
-    """Pair the latest usable source with its first subsequent target.
+    """Return an unambiguous transition pair for a single-occurrence edge.
 
-    A parser trace often repeats one event point for several records or I/O calls.
-    Taking the last target in the entire case can therefore cross a call boundary.
+    Repeated event points are deliberately rejected here.  Without an explicit
+    runtime identity, selecting the last source and first following target is only
+    an ordered witness and can cross loop/call boundaries.  Callers that have an
+    explicit, separately validated pairing rule must resolve it themselves.
     """
     sources = [
         (index, event)
@@ -530,11 +784,304 @@ def _transition_event_pair(
         for index, event in enumerate(case["events"])
         if event.get("point") == target_point
     ]
-    for source in reversed(sources):
-        target = next((item for item in targets if item[0] > source[0]), None)
-        if target is not None:
-            return source, target
-    return None
+    if len(sources) != 1 or len(targets) != 1:
+        return None
+    source, target = sources[0], targets[0]
+    return (source, target) if target[0] > source[0] else None
+
+
+def _transition_relation_pair(
+    assertion: dict[str, Any], case: dict[str, Any]
+) -> tuple[
+    tuple[tuple[int, dict[str, Any]], tuple[int, dict[str, Any]]] | None,
+    dict[str, Any],
+]:
+    """Resolve a repeated transition only when one relation-matching pair exists.
+
+    This is intentionally stricter than the historical positional fallback.  It
+    is useful for a manually audited edge such as a callback pointer flowing to a
+    delayed-work item: all source/target candidates are examined, and exactly one
+    pair must satisfy the frozen cross-event relation.  Multiple matches remain
+    ambiguous because equal values do not establish loop or call identity.
+    """
+    source_point = assertion["from"]
+    target_point = assertion["at"]
+    sources = [
+        (index, event)
+        for index, event in enumerate(case["events"])
+        if event.get("point") == source_point
+    ]
+    targets = [
+        (index, event)
+        for index, event in enumerate(case["events"])
+        if event.get("point") == target_point
+    ]
+    candidates = [
+        (source, target)
+        for source in sources
+        for target in targets
+        if target[0] > source[0]
+    ]
+    matching: list[
+        tuple[tuple[int, dict[str, Any]], tuple[int, dict[str, Any]]]
+    ] = []
+    for source, target in candidates:
+        checked = _check(
+            assertion,
+            case,
+            target[1],
+            bound_events={source_point: source[1], target_point: target[1]},
+        )
+        if checked is not None and checked[0]:
+            matching.append((source, target))
+    meta = {
+        "pairing_mode": "unique_relation_match",
+        "candidate_pair_count": len(candidates),
+        "matching_pair_count": len(matching),
+    }
+    if len(matching) == 1:
+        return matching[0], meta
+    return None, meta
+
+
+def _transition_key_pair(
+    assertion: dict[str, Any], case: dict[str, Any]
+) -> tuple[
+    tuple[tuple[int, dict[str, Any]], tuple[int, dict[str, Any]]] | None,
+    dict[str, Any],
+]:
+    """Pair repeated events using an explicitly named runtime identity field.
+
+    `one_to_one_key` requires every source and target to have exactly one
+    subsequent partner with the same key and no unpaired events.  `broadcast_key`
+    is for one source event whose derived object is intentionally checked at
+    multiple later points; every target must carry the same key.  These modes do
+    not infer identity from address equality unless the assertion explicitly
+    declares the field as its key.
+    """
+    pairing = assertion.get("pairing") or {}
+    mode = pairing.get("mode")
+    source_field = str(pairing.get("source_field") or "")
+    target_field = str(pairing.get("target_field") or "")
+    sources = [
+        (index, event)
+        for index, event in enumerate(case["events"])
+        if event.get("point") == assertion["from"]
+    ]
+    targets = [
+        (index, event)
+        for index, event in enumerate(case["events"])
+        if event.get("point") == assertion["at"]
+    ]
+    meta = {
+        "pairing_mode": mode,
+        "source_field": source_field,
+        "target_field": target_field,
+        "source_event_count": len(sources),
+        "target_event_count": len(targets),
+    }
+    if not source_field or not target_field:
+        meta["pairing_complete"] = False
+        meta["pairing_error"] = "source_field and target_field are required"
+        return None, meta
+    if mode == "broadcast_key" and len(sources) == 1:
+        source = sources[0]
+        later_targets = [target for target in targets if target[0] > source[0]]
+        source_key = source[1].get(source_field)
+        matching = [
+            target
+            for target in later_targets
+            if target[1].get(target_field) == source_key
+        ]
+        complete = bool(matching) and len(matching) == len(later_targets)
+        meta.update(
+            {
+                "matched_pair_count": len(matching),
+                "unmatched_target_count": len(later_targets) - len(matching),
+                "pairing_complete": complete,
+            }
+        )
+        return ((source, matching[-1]), meta) if complete else (None, meta)
+    if mode != "one_to_one_key":
+        meta["pairing_complete"] = False
+        meta["pairing_error"] = f"unsupported pairing mode: {mode!r}"
+        return None, meta
+    matches: list[
+        tuple[tuple[int, dict[str, Any]], tuple[int, dict[str, Any]]]
+    ] = []
+    used_targets: set[int] = set()
+    ambiguous_sources = 0
+    for source in sources:
+        source_key = source[1].get(source_field)
+        candidates = [
+            target
+            for target in targets
+            if target[0] > source[0]
+            and target[0] not in used_targets
+            and target[1].get(target_field) == source_key
+        ]
+        if len(candidates) != 1:
+            ambiguous_sources += 1
+            continue
+        target = candidates[0]
+        used_targets.add(target[0])
+        matches.append((source, target))
+    complete = (
+        bool(matches)
+        and ambiguous_sources == 0
+        and len(matches) == len(sources) == len(targets)
+    )
+    meta.update(
+        {
+            "matched_pair_count": len(matches),
+            "unmatched_source_count": len(sources) - len(matches),
+            "unmatched_target_count": len(targets) - len(used_targets),
+            "ambiguous_source_count": ambiguous_sources,
+            "pairing_complete": complete,
+        }
+    )
+    return (matches[-1] if complete else None), meta
+
+
+def _transition_order_pairs(
+    assertion: dict[str, Any], case: dict[str, Any]
+) -> tuple[
+    list[tuple[tuple[int, dict[str, Any]], tuple[int, dict[str, Any]]]],
+    dict[str, Any],
+]:
+    """Resolve explicitly declared structural fan-in/fan-out transitions.
+
+    These modes are for probes that expose a well-defined event structure but
+    do not expose a value-level identity field.  They are deliberately
+    explicit in the frozen assertion spec:
+
+    * ``one_to_one_order`` pairs source and target occurrences by order;
+    * ``broadcast_order`` checks one source against every later target;
+    * ``one_to_many_order`` groups targets between consecutive source events;
+    * ``many_to_one_order`` groups sources between consecutive target events.
+
+    The evaluator never infers one of these modes from counts.  The GT author
+    must declare the mode, and every resulting pair is checked rather than
+    checking only the last source/first target.
+    """
+    pairing = assertion.get("pairing") or {}
+    mode = str(pairing.get("mode") or "")
+    sources = [
+        (index, event)
+        for index, event in enumerate(case["events"])
+        if event.get("point") == assertion["from"]
+    ]
+    targets = [
+        (index, event)
+        for index, event in enumerate(case["events"])
+        if event.get("point") == assertion["at"]
+    ]
+    meta: dict[str, Any] = {
+        "pairing_mode": mode,
+        "source_event_count": len(sources),
+        "target_event_count": len(targets),
+    }
+    pairs: list[
+        tuple[tuple[int, dict[str, Any]], tuple[int, dict[str, Any]]]
+    ] = []
+
+    if mode == "one_to_one_order":
+        if len(sources) != len(targets) or not sources:
+            meta["pairing_complete"] = False
+            meta["pairing_error"] = "one_to_one_order requires equal non-zero counts"
+            return pairs, meta
+        for source, target in zip(sources, targets):
+            if target[0] <= source[0]:
+                meta["pairing_complete"] = False
+                meta["pairing_error"] = "target is not after its ordered source"
+                return [], meta
+            pairs.append((source, target))
+    elif mode == "many_to_one_key":
+        source_field = str(pairing.get("source_field") or "")
+        target_field = str(pairing.get("target_field") or "")
+        if not source_field or not target_field or not sources or not targets:
+            meta["pairing_complete"] = False
+            meta["pairing_error"] = (
+                "many_to_one_key requires source_field, target_field, and both endpoints"
+            )
+            return pairs, meta
+        previous_target_index = -1
+        for target in targets:
+            matching = [
+                source
+                for source in sources
+                if previous_target_index < source[0] < target[0]
+                and source[1].get(source_field) == target[1].get(target_field)
+            ]
+            if len(matching) != 1:
+                meta["pairing_complete"] = False
+                meta["pairing_error"] = (
+                    "each target must have exactly one preceding source with the same key"
+                )
+                meta["ambiguous_target_count"] = meta.get("ambiguous_target_count", 0) + (
+                    1 if len(matching) > 1 else 0
+                )
+                return [], meta
+            pairs.append((matching[0], target))
+            previous_target_index = target[0]
+    elif mode == "broadcast_order":
+        if len(sources) != 1:
+            meta["pairing_complete"] = False
+            meta["pairing_error"] = "broadcast_order requires exactly one source"
+            return pairs, meta
+        source = sources[0]
+        later_targets = [target for target in targets if target[0] > source[0]]
+        if not later_targets:
+            meta["pairing_complete"] = False
+            meta["pairing_error"] = "broadcast_order has no later target"
+            return pairs, meta
+        pairs.extend((source, target) for target in later_targets)
+    elif mode == "one_to_many_order":
+        if not sources or not targets:
+            meta["pairing_complete"] = False
+            meta["pairing_error"] = "one_to_many_order requires both endpoints"
+            return pairs, meta
+        for source_index, source in enumerate(sources):
+            next_source_index = (
+                sources[source_index + 1][0]
+                if source_index + 1 < len(sources)
+                else len(case["events"])
+            )
+            grouped = [
+                target
+                for target in targets
+                if source[0] < target[0] < next_source_index
+            ]
+            if not grouped:
+                meta["pairing_complete"] = False
+                meta["pairing_error"] = "a source has no targets before the next source"
+                return [], meta
+            pairs.extend((source, target) for target in grouped)
+    elif mode == "many_to_one_order":
+        if not sources or not targets:
+            meta["pairing_complete"] = False
+            meta["pairing_error"] = "many_to_one_order requires both endpoints"
+            return pairs, meta
+        previous_target_index = -1
+        for target in targets:
+            grouped = [
+                source
+                for source in sources
+                if previous_target_index < source[0] < target[0]
+            ]
+            if not grouped:
+                meta["pairing_complete"] = False
+                meta["pairing_error"] = "a target has no preceding sources in its group"
+                return [], meta
+            pairs.extend((source, target) for source in grouped)
+            previous_target_index = target[0]
+    else:
+        meta["pairing_complete"] = False
+        meta["pairing_error"] = f"unsupported pairing mode: {mode!r}"
+        return pairs, meta
+
+    meta.update({"matched_pair_count": len(pairs), "pairing_complete": bool(pairs)})
+    return pairs, meta
 
 
 def _operand(
@@ -589,8 +1136,94 @@ def evaluate_assertion(
     del version  # The same assertion is executed against both versions.
     transition_meta: dict[str, Any] = {}
     bound_events: dict[str, dict[str, Any]] | None = None
+    ordered_pairs: list[
+        tuple[tuple[int, dict[str, Any]], tuple[int, dict[str, Any]]]
+    ] | None = None
     if assertion["kind"] == "transition":
-        pair = _transition_event_pair(case, assertion["from"], assertion["at"])
+        pairing_meta: dict[str, Any] = {}
+        pairing = assertion.get("pairing") or {}
+        if pairing.get("mode") == "unique_relation_match":
+            pair, pairing_meta = _transition_relation_pair(assertion, case)
+            if pair is None:
+                source_count = sum(
+                    event.get("point") == assertion["from"]
+                    for event in case["events"]
+                )
+                target_count = sum(
+                    event.get("point") == assertion["at"]
+                    for event in case["events"]
+                )
+                status = (
+                    "ambiguous_transition"
+                    if pairing_meta.get("matching_pair_count", 0) > 1
+                    else "unmatched_transition"
+                )
+                return {
+                    "from": assertion["from"],
+                    "to": assertion["at"],
+                    "source_count": source_count,
+                    "target_count": target_count,
+                    **pairing_meta,
+                    "status": status,
+                    "satisfied": False,
+                }
+        elif pairing.get("mode") in {"one_to_one_key", "broadcast_key"}:
+            pair, pairing_meta = _transition_key_pair(assertion, case)
+            if pair is None or not pairing_meta.get("pairing_complete"):
+                return {
+                    "from": assertion["from"],
+                    "to": assertion["at"],
+                    **pairing_meta,
+                    "status": "ambiguous_transition",
+                    "satisfied": False,
+                }
+        elif pairing.get("mode") in {
+            "one_to_one_order",
+            "broadcast_order",
+            "one_to_many_order",
+            "many_to_one_order",
+            "many_to_one_key",
+        }:
+            ordered_pairs, pairing_meta = _transition_order_pairs(assertion, case)
+            if not ordered_pairs or not pairing_meta.get("pairing_complete"):
+                if not pairing_meta.get("source_event_count") or not pairing_meta.get(
+                    "target_event_count"
+                ):
+                    return {
+                        "from": assertion["from"],
+                        "to": assertion["at"],
+                        **pairing_meta,
+                        "status": "not_exercised",
+                        "satisfied": None,
+                    }
+                return {
+                    "from": assertion["from"],
+                    "to": assertion["at"],
+                    **pairing_meta,
+                    "status": "ambiguous_transition",
+                    "satisfied": False,
+                }
+            pair = ordered_pairs[-1]
+        else:
+            pair = _transition_event_pair(case, assertion["from"], assertion["at"])
+            if pair is None:
+                source_count = sum(
+                    event.get("point") == assertion["from"]
+                    for event in case["events"]
+                )
+                target_count = sum(
+                    event.get("point") == assertion["at"]
+                    for event in case["events"]
+                )
+                if source_count > 1 or target_count > 1:
+                    return {
+                        "from": assertion["from"],
+                        "to": assertion["at"],
+                        "source_count": source_count,
+                        "target_count": target_count,
+                        "status": "ambiguous_transition",
+                        "satisfied": False,
+                    }
         if pair is None:
             any_source = _event_with_index(case, assertion["from"])
             any_target = _event_with_index(case, assertion["at"])
@@ -614,6 +1247,7 @@ def evaluate_assertion(
             "from_index": source_index,
             "to_index": target_index,
             "ordered": True,
+            **pairing_meta,
         }
         bound_events = {
             assertion["from"]: source_event,
@@ -630,12 +1264,53 @@ def evaluate_assertion(
                 }
             return {"status": "not_exercised", "satisfied": None}
         target_index, target_event = target
-    checked = _check(
-        assertion,
-        case,
-        target_event,
-        bound_events=bound_events,
-    )
+    if ordered_pairs is not None:
+        pair_results: list[dict[str, Any]] = []
+        checked_values: list[tuple[bool, Any, Any, str]] = []
+        for source_pair, target_pair in ordered_pairs:
+            checked_pair = _check(
+                assertion,
+                case,
+                target_pair[1],
+                bound_events={
+                    assertion["from"]: source_pair[1],
+                    assertion["at"]: target_pair[1],
+                },
+            )
+            if checked_pair is None:
+                return {
+                    **transition_meta,
+                    "status": "not_exercised",
+                    "satisfied": None,
+                }
+            checked_values.append(checked_pair)
+            pair_results.append(
+                {
+                    "from_index": source_pair[0],
+                    "to_index": target_pair[0],
+                    "satisfied": checked_pair[0],
+                }
+            )
+        transition_meta["paired_event_count"] = len(pair_results)
+        transition_meta["pair_results"] = pair_results
+        checked = checked_values[-1]
+        if not all(item[0] for item in checked_values):
+            satisfied, left, right, op_name = checked
+            return {
+                **transition_meta,
+                "left": left,
+                "right": right,
+                "op": op_name,
+                "status": "refuted",
+                "satisfied": False,
+            }
+    else:
+        checked = _check(
+            assertion,
+            case,
+            target_event,
+            bound_events=bound_events,
+        )
     if checked is None:
         return {**transition_meta, "status": "not_exercised", "satisfied": None}
     satisfied, left, right, op_name = checked
@@ -691,8 +1366,25 @@ def validate_assertions(
         fixed_status = matrix["fixed"].get(original, {}).get("status")
         fixed_original_case = fixed_cases.get(original) or {}
         fixed_crashed = str(fixed_original_case.get("result") or "") == "crash"
+        observation_side = assertion.get("side", "vulnerable")
+        observation_status = matrix[observation_side].get(original, {}).get("status")
+        side_policy_error = None
         if assertion["kind"] in {"observed", "transition"}:
-            verified = vulnerable_status == "satisfied"
+            # The expected outcome is evaluator-owned.  Agent-provided
+            # `expected` values are rejected by validate_frozen_spec above.
+            # Most observations are made on the vulnerable replay. A
+            # differential regression may stop before a later checkpoint,
+            # however; in that case the only executable witness is the fixed
+            # replay. Such a fixed-side observation is accepted only when the
+            # vulnerable replay did not already satisfy the same assertion,
+            # preventing an agent from selecting the fixed side merely to
+            # bypass a failed vulnerable-side predicate.
+            if observation_side == "fixed" and vulnerable_status == "satisfied":
+                side_policy_error = (
+                    "fixed-side observation is not allowed when the vulnerable "
+                    "replay already satisfies the assertion"
+                )
+            verified = observation_status == "satisfied" and side_policy_error is None
         elif assertion.get("protects"):
             genuine_witness_case = None
             fixed_non_original_cases = [
@@ -707,10 +1399,15 @@ def validate_assertions(
                     ),
                     None,
                 )
+            sanitizer_guard_accepted = (
+                not differential_applicable
+                and fixed_status in _FIXED_GUARD_STATUSES
+                and not fixed_crashed
+            )
             fixed_guard_accepted = (
                 fixed_status in _FIXED_GUARD_STATUSES
                 and not fixed_crashed
-                and bool(fixed_non_original_cases)
+                and (bool(fixed_non_original_cases) or sanitizer_guard_accepted)
             )
             verified = vulnerable_status == "violated" and (
                 fixed_status == "genuine"
@@ -723,18 +1420,28 @@ def validate_assertions(
             "invariants": list(assertion.get("invariants", [])),
             "kind": assertion["kind"],
             "verified": verified,
+            "evidence_side": observation_side,
             "matrix": matrix,
         }
+        if side_policy_error:
+            item["verification_error"] = side_policy_error
         if verified:
             # A `required` assertion is the only kind whose verification uses the
             # vulnerable/fixed differential; observed/transition are established on
             # the vulnerable side alone. Recording this keeps `all_verified` from
             # reading as "differentially confirmed" when it is not.
-            item["verification"] = (
-                "differential"
-                if assertion["kind"] == "required"
-                else "vulnerable_side_only"
-            )
+            if assertion["kind"] == "required":
+                item["verification"] = (
+                    "differential"
+                    if differential_applicable
+                    else "sanitizer_oracle"
+                )
+            else:
+                item["verification"] = (
+                    "fixed_side_only"
+                    if observation_side == "fixed"
+                    else "vulnerable_side_only"
+                )
         if assertion.get("protects") and fixed_status in _FIXED_GUARD_STATUSES:
             item["genuine_witness_case"] = genuine_witness_case
             item["fixed_guard_status"] = fixed_status
@@ -743,7 +1450,11 @@ def validate_assertions(
             if fixed_guard_accepted:
                 item["fixed_guard_acceptance"] = (
                     "fixed original skipped the protected event and exited cleanly; "
-                    "one fixed perturbation was attempted and recorded"
+                    + (
+                        "the sanitizer is the authoritative non-differential oracle"
+                        if sanitizer_guard_accepted
+                        else "one fixed perturbation was attempted and recorded"
+                    )
                 )
             elif genuine_witness_case is None:
                 item["verification_error"] = (
@@ -767,11 +1478,28 @@ def validate_assertions(
                 "operation, after every guard that can skip it; a probe emitted at "
                 "block entry observes reaching the block, not performing the operation"
             )
-        if assertion["kind"] == "required" and vulnerable_status != "violated":
+        # Predicate evaluators report a failed safety obligation as
+        # ``refuted``.  ``violated`` is a perturbation/protected-event status,
+        # not the result status of a normal required relation.  Treating the
+        # latter as the former made every semantically correct issue GT carry
+        # a stale root_not_violated_on_vulnerable_witness diagnostic.
+        # A protected root assertion is evaluated at the protected operation.
+        # On that path, the vulnerable witness is represented as ``violated``
+        # (rather than the ordinary unprotected ``refuted`` status).  Treating
+        # only ``refuted`` as semantically valid left stale
+        # root_not_violated_on_vulnerable_witness diagnostics next to
+        # required_verified=true.
+        valid_vulnerable_statuses = {"refuted"}
+        if assertion.get("protects"):
+            valid_vulnerable_statuses.add("violated")
+        if (
+            assertion["kind"] == "required"
+            and vulnerable_status not in valid_vulnerable_statuses
+        ):
             vulnerable_original = matrix["vulnerable"].get(original, {})
             semantic_failures.append({
                 "id": assertion["id"],
-                "reason": "required root predicate is not violated on the vulnerable original witness",
+                "reason": "required root predicate is not refuted on the vulnerable original witness",
                 "vulnerable_status": vulnerable_status,
                 "left": vulnerable_original.get("left"),
                 "op": vulnerable_original.get("op"),
@@ -824,10 +1552,10 @@ def validate_assertions(
         output["stage04b_failure"] = {
             "classification": "semantic_root_failure",
             "message": (
-                "At least one required root predicate was already satisfied or "
-                "not exercised on the vulnerable original witness. Stage 04A "
-                "must choose a safety obligation that the vulnerable crashing "
-                "run violates before the protected operation."
+                "At least one required root predicate was not refuted on the "
+                "vulnerable original witness. The GT must choose a safety "
+                "obligation that the vulnerable run violates before the "
+                "protected operation."
             ),
             "evidence": semantic_failures,
         }
@@ -1075,7 +1803,7 @@ def build_verified_invariants(
         is_source_identity = (
             node.get("role") == "source"
             and isinstance(relation, dict)
-            and relation.get("op") == "same_object"
+            and relation.get("op") == "eq"
         )
         return (
             invariant_id in verified_invariant_ids
@@ -1107,7 +1835,8 @@ def build_perturbation_results(
         item for item in results.get("assertions", [])
         if item.get("kind") == "required" and item.get("matrix")
     ]
-    needed_ids = [
+    sanitizer_oracle = results.get("differential_status") == "not_applicable"
+    needed_ids = [] if sanitizer_oracle else [
         str(item["id"])
         for item in required
         if (
@@ -1130,20 +1859,80 @@ def build_perturbation_results(
         for item in required:
             vulnerable = item["matrix"].get("vulnerable", {}).get(name, {})
             fixed = item["matrix"].get("fixed", {}).get(name, {})
-            useful = str(item["id"]) in needed_ids and fixed.get("status") == "genuine"
+            # A fixed-side perturbation normally gives a `genuine` witness: the
+            # safety obligation holds while the protected operation still runs.
+            # Some fixes intentionally block the dangerous operation altogether
+            # (for example, default XML DTD hardening).  An explicit perturbation
+            # that deliberately re-opens the unsafe configuration then produces
+            # a `violated` witness instead.  It is still useful evidence because
+            # it exercises the same root/sink coupling under the documented
+            # unsafe configuration; do not silently discard it as “no witness”.
+            fixed_status = fixed.get("status")
+            useful = (
+                str(item["id"]) in needed_ids
+                and (
+                    (
+                        fixed_status in {"genuine", "violated"}
+                        and fixed.get("triggered") is True
+                    )
+                    or (
+                        # A fix that removes the dangerous operation can be
+                        # validated with a clean control input: both sides enter
+                        # the guarded path, but neither performs the protected
+                        # operation.  This is weaker than a genuine witness but
+                        # is the correct evidence when no safe execution can
+                        # reach a sink that the fix is designed to suppress.
+                        fixed_status == "avoided"
+                        and vulnerable.get("status") in {"guarded", "avoided"}
+                        and fixed.get("triggered") is False
+                    )
+                )
+            )
             assertions.append({
                 "id": item["id"],
                 "vulnerable_status": vulnerable.get("status", "missing"),
                 "fixed_status": fixed.get("status", "missing"),
                 "fixed_protected_event": fixed.get("triggered"),
+                "fixed_witness_kind": (
+                    "safe_operation_with_obligation"
+                    if fixed_status == "genuine"
+                    else "explicit_unsafe_configuration"
+                    if fixed_status == "violated"
+                    else "guarded_clean_control"
+                    if fixed_status == "avoided"
+                    and vulnerable.get("status") in {"guarded", "avoided"}
+                    and fixed.get("triggered") is False
+                    else None
+                ),
                 "useful": useful,
             })
         cases.append({"name": name, "assertions": assertions})
-    witnesses = {
-        str(item["id"]): item.get("genuine_witness_case")
-        for item in required
-        if str(item["id"]) in needed_ids
-    }
+    witnesses = {}
+    for item in required:
+        assertion_id = str(item["id"])
+        if assertion_id not in needed_ids:
+            continue
+        witness = next(
+            (
+                name
+                for name, outcome in item["matrix"].get("fixed", {}).items()
+                if name != original
+                and (
+                    (
+                        outcome.get("status") in {"genuine", "violated"}
+                        and outcome.get("triggered") is True
+                    )
+                    or (
+                        outcome.get("status") == "avoided"
+                        and item["matrix"].get("vulnerable", {}).get(name, {}).get("status")
+                        in {"guarded", "avoided"}
+                        and outcome.get("triggered") is False
+                    )
+                )
+            ),
+            None,
+        )
+        witnesses[assertion_id] = witness
     all_needed_witnessed = all(witnesses.get(assertion_id) for assertion_id in needed_ids)
     attempted_cases = [case for case in cases if case.get("name")]
     single_attempt_recorded = (not needed_ids) or bool(attempted_cases)
@@ -1152,6 +1941,9 @@ def build_perturbation_results(
         "sample_id": spec.get("sample_id"),
         "needed": bool(needed_ids),
         "reason": (
+            "MSAN sanitizer is the authoritative oracle; fixed replay was clean, "
+            "so fixed-side perturbation is not required"
+            if sanitizer_oracle else
             "fixed original skipped protected operation for: " + ", ".join(needed_ids)
             if needed_ids else
             "fixed original did not leave a guarded/avoided required assertion"
@@ -1162,7 +1954,7 @@ def build_perturbation_results(
         "single_perturbation_attempt_recorded": single_attempt_recorded,
         "accepted_after_single_attempt": bool(needed_ids)
         and single_attempt_recorded
-        and not all_needed_witnessed,
+        and all_needed_witnessed,
     }
 
 
@@ -1345,10 +2137,13 @@ def main(argv: list[str] | None = None) -> int:
         report: dict[str, Any] = {"invariant_binding": binding}
         ok = binding["valid"]
         # Binding-coverage gate over the Stage-04 side maps, when provided.
-        if args.field_bindings or args.event_locations:
+        if args.event_locations:
             coverage = validate_binding_coverage(
                 spec,
-                _load_map_file(args.field_bindings, "bindings"),
+                _load_effective_bindings(
+                    json.loads(args.verified_invariants.read_text(encoding="utf-8")),
+                    args.field_bindings,
+                ),
                 _load_map_file(args.event_locations, "locations"),
             )
             report["binding_coverage"] = coverage
@@ -1387,7 +2182,23 @@ def main(argv: list[str] | None = None) -> int:
             projected_verified_invariants, spec
         )
     args.results_out.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
-    if args.verified_invariants and projected_verified_invariants is not None:
+    # A replay failure must never destroy the frozen GT graph.  Historically
+    # this write happened even when an event was missing or a required
+    # assertion failed, leaving only an empty/partial projected graph for the
+    # next repair attempt.  The projected graph is a durable GT artifact only
+    # after every candidate assertion and the invariant-binding gate succeed;
+    # otherwise keep the input graph intact and expose the failure in the
+    # result files.
+    can_freeze_projected = bool(
+        results.get("all_verified")
+        and isinstance(results.get("invariant_binding"), dict)
+        and results["invariant_binding"].get("valid") is True
+    )
+    if (
+        args.verified_invariants
+        and projected_verified_invariants is not None
+        and can_freeze_projected
+    ):
         args.verified_invariants.write_text(
             json.dumps(projected_verified_invariants, indent=2)
             + "\n",
@@ -1406,11 +2217,11 @@ def main(argv: list[str] | None = None) -> int:
             encoding="utf-8",
         )
     if args.assertion_reward_spec_out:
-        if not args.field_bindings or not args.event_locations:
-            parser.error(
-                "--assertion-reward-spec-out requires --field-bindings and --event-locations"
-            )
-        field_bindings = _load_map_file(args.field_bindings, "bindings")
+        if not args.event_locations:
+            parser.error("--assertion-reward-spec-out requires --event-locations")
+        field_bindings = _load_effective_bindings(
+            verified_invariants or {}, args.field_bindings
+        )
         event_locations = _load_map_file(args.event_locations, "locations")
         ground_truth = (
             json.loads(args.ground_truth.read_text(encoding="utf-8"))

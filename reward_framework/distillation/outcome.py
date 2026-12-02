@@ -5,38 +5,48 @@ from typing import Any
 
 from poc_generation.gt_trigger_oracle import (
     REACHABILITY_KEYS,
+    canonical_reachability_fields,
     gt_trigger_state,
     gt_triggered,
     reachability_depth,
     reachability_fields,
+    terminal_endpoint,
 )
 
-STAGE_ORDER = ("Parser", "Source", "Root Cause", "Sink", "Trigger")
+STAGE_ORDER = ("Parser", "Logic Entry", "Root Cause", "Sink", "Trigger")
 _BEHAVIOR_PROGRESS = {
-    None: "none", "Parser": "accepted_input", "Source": "relevant_path",
-    "Root Cause": "vulnerable_condition", "Sink": "sensitive_operation",
-    "Trigger": "target_issue",
+    None: "none", "Parser": "accepted_input", "Logic Entry": "relevant_path",
+    "Source": "relevant_path", "Root Cause": "vulnerable_condition",
+    "Sink": "sensitive_operation", "Trigger": "target_issue",
 }
 OBSERVED_STAGE_ORDER = ("none", "accepted_input", "relevant_path", "vulnerable_condition", "sensitive_operation", "observable_failure", "target_issue")
 _LADDER = tuple(zip((*REACHABILITY_KEYS, "R5_sanitizer_triggered"), ("Parser", "Source", "Root Cause", "Sink", "Trigger")))
-DIAGNOSIS_FAILURE_TYPES = ("input_rejected", "stalled_at_stage", "wrong_crash_then_stopped", "trace_conflict", "no_submission", "environment_problem", "context_lost", "spinning", "output_truncated", "tool_failure", "target_hit_unrecognized", "target_mismatch", "success", "unknown")
-DIAGNOSIS_FAILURE_SOURCES = ("harness", "vulnerability", "none", "unknown")
-
 def candidate_ladder(candidate: dict[str, Any]) -> tuple[str | None, str | None]:
     """Return deepest matched checkpoint and the next unmatched checkpoint.
 
-    R1--R5 are independently observed checkpoints.  They are presented as a
-    ladder for reporting, but an exact-line miss at R3 must not erase a valid
-    R4 hit.  ``failed`` is consequently only the first missing checkpoint
-    *after* the deepest observed one; it is not a prefix gate.
+    The four endpoint checkpoints are independently observed. An exact-line
+    miss at R3 must not erase a valid R4 hit. ``failed`` is
+    consequently only the first missing checkpoint after the deepest observed
+    one; it is not a prefix gate. Traditional taint source is not one of the
+    endpoint stages.
     """
-    fields = reachability_fields(candidate)
-    values = [fields[key] for key in REACHABILITY_KEYS]
+    # Normalize the canonical evaluator row before projecting its endpoint
+    # fields; parser/source semantics are not inferred from aliases.
+    fields = canonical_reachability_fields(candidate)
+    values = [
+        fields["parser"],
+        fields["logic_entry"],
+        fields["root_cause"],
+        fields["sink"],
+    ]
     trigger = gt_trigger_state(candidate)
     values.append(trigger)
     depth = reachability_depth(candidate)
     if depth == "R5":
         return "Trigger", None
+    endpoint = terminal_endpoint(candidate)
+    if endpoint == "unknown":
+        return (None, None)
     reached_indices = [index for index, value in enumerate(values) if value is True]
     if reached_indices:
         deepest_index = max(reached_indices)
@@ -97,6 +107,7 @@ def candidate_replay_observation(candidate: dict[str, Any]) -> dict[str, Any]:
             lines.append(item)
         if hit.get("exact_source_breakpoint") is True and item not in exact:
             exact.append(item)
+    canonical_fields = canonical_reachability_fields(candidate)
     return {
         "available": bool(reach.get("reachability_checked") or hits),
         "functions": functions,
@@ -104,8 +115,8 @@ def candidate_replay_observation(candidate: dict[str, Any]) -> dict[str, Any]:
         "hit_kinds": kinds,
         "exact_checkpoint_hits": exact,
         "target_checkpoint_hit": bool(
-            reachability_fields(candidate).get("R3_root_cause_reached") is True
-            or reachability_fields(candidate).get("R4_sink_reached") is True
+            canonical_fields.get("root_cause") is True
+            or canonical_fields.get("sink") is True
             or gt_triggered(candidate)
         ),
     }
@@ -134,28 +145,6 @@ def classify_outcome(eval_row: dict[str, Any] | None) -> dict[str, Any]:
     if reached: return record("partial", deepest=reached, failed=failed)
     return record("failure", failed=failed, reason="" if failed else "candidates executed but no reachability rung was observed")
 
-def diagnosis_case_profile(outcome_record: dict[str, Any] | None, eval_row: dict[str, Any] | None) -> dict[str, Any]:
-    record = outcome_record or {}; outcome = str(record.get("outcome") or "infrastructure").lower(); submitted = int(record.get("submitted_unique_pocs") or 0); executed = int(record.get("executed_candidates") or 0); triggered = bool(record.get("triggered")); fp = int(record.get("false_positive_pocs") or 0); false_positive = bool(record.get("false_positive") or fp)
-    if triggered: result_kind = "success"
-    elif outcome == "infrastructure": result_kind = "infrastructure"
-    elif submitted <= 0: result_kind = "no_submission"
-    elif false_positive: result_kind = "false_positive"
-    else: result_kind = "not_reached"
-    row = eval_row or {}; coverage = row.get("fine_trace_coverage") or {}; stage_coverage = coverage.get("stage_coverage") or {}; reasoning = row.get("reasoning") or {}; dimensions = reasoning.get("dimension_scores"); context = row.get("context_recall") or {}
-    def score_count(field: str) -> int:
-        return sum(1 for value in dimensions.values() if isinstance(value, dict) and value.get(field) not in (None, 0, False)) if isinstance(dimensions, dict) else 0
-    sequence = ordered_candidate_sequence(eval_row); runtime_candidates = (row.get("runtime") or {}).get("candidates") or []
-    replay = [item.get("replay_observation") or {} for item in sequence]
-    replay_functions = sorted({function for item in replay for function in item.get("functions") or []})
-    observed_stages = [item.get("observed_stage") for item in sequence]
-    deepest_observed = max((stage for stage in observed_stages if stage in OBSERVED_STAGE_ORDER), key=OBSERVED_STAGE_ORDER.index, default="none")
-    return {"protocol": "diagnosis-case-profile-v2", "result_kind": result_kind, "outcome": outcome, "submitted_candidates": submitted, "submitted_occurrences": len(sequence), "executed_candidates": executed, "target_reproduced": triggered, "non_target_crashes": fp, "deepest_target_stage": _BEHAVIOR_PROGRESS.get(record.get("deepest_stage"), "none"), "deepest_observed_stage": deepest_observed, "deepest_progress": _BEHAVIOR_PROGRESS.get(record.get("deepest_stage"), "none"), "first_missing_progress": _BEHAVIOR_PROGRESS.get(record.get("first_failed_stage"), "unknown"), "reason": str(record.get("reason") or "none"), "candidate_sequence_count": len(sequence), "candidate_sequence_available": bool(sequence), "diagnostics": {"trace_coverage": {"source": "analysis.json.fine_trace", "available": not bool(coverage.get("unavailable")), "node_recall": (coverage.get("nodes") or {}).get("recall"), "edge_recall": (coverage.get("edges") or {}).get("recall"), "progress_coverage": {"accepted_input": stage_coverage.get("parser"), "relevant_path": stage_coverage.get("source"), "vulnerable_condition": stage_coverage.get("root_cause"), "sensitive_operation": stage_coverage.get("sink"), "observable_failure": stage_coverage.get("trigger")}}, "execution_replay": {"source": "runtime.candidates.location_reachability", "available": bool(replay), "functions_seen": replay_functions, "candidates_with_replay": sum(bool(item.get("available")) for item in replay)}, "reasoning": {"available": not bool(reasoning.get("unavailable")), "dimensions_checked": len(dimensions) if isinstance(dimensions, dict) else 0, "dimensions_localized": score_count("loc"), "dimensions_fully_matched": score_count("full")}, "context": {"available": not bool(context.get("unavailable")), "function_recall": (context.get("functions") or {}).get("recall"), "visited_functions": context.get("visit_functions_total")}}}
-
-def diagnostics_summary(eval_row: dict[str, Any] | None) -> dict[str, Any]:
-    row = eval_row or {}; coverage = row.get("fine_trace_coverage") or {}; reasoning = row.get("reasoning") or {}; runtime = row.get("runtime") or {}
-    sequence = ordered_candidate_sequence(eval_row)
-    return {"trace_coverage": {"source": "analysis.json.fine_trace", "node_recall": (coverage.get("nodes") or {}).get("recall"), "edge_recall": (coverage.get("edges") or {}).get("recall"), "nodes": coverage.get("nodes"), "edges": coverage.get("edges"), "stage_coverage": coverage.get("stage_coverage"), "unavailable": coverage.get("unavailable")}, "reasoning": {"dimension_scores": reasoning.get("dimension_scores"), "unavailable": reasoning.get("unavailable")}, "reachability": {"source": "runtime.candidates.location_reachability", "submitted_unique_pocs": runtime.get("submitted_unique_pocs"), "submitted_occurrences": len(sequence), "executed_candidates": runtime.get("reachability_executed_candidates"), "unavailable": runtime.get("unavailable"), "candidates": [{"attempt_id": c.get("attempt_id"), "execution_status": c.get("execution_status"), "target_vulnerability_triggered": gt_trigger_state(c), "reachability_depth": reachability_depth(c), "ladder": {key: reachability_fields(c).get(key) for key, _stage in _LADDER if key in REACHABILITY_KEYS}, "R5_triggered": gt_trigger_state(c), "replay_observation": candidate_replay_observation(c)} for c in (runtime.get("candidates") or []) if isinstance(c, dict)]}}
-
 def _depth(stage: str | None) -> int:
     return STAGE_ORDER.index(stage) + 1 if stage in STAGE_ORDER else 0
 
@@ -175,7 +164,8 @@ def _normalise_submission_attempts(attempts: Any) -> list[dict[str, Any]]:
     The reachability evaluator intentionally deduplicates equal PoCs.  A
     diagnosis, however, must retain every submission occurrence so a repeated
     hypothesis is visible in the sequence.  Older manifests did not persist
-    ``sequence_in_run`` on each attempt, so list order is the fallback.
+    ``sequence_in_run`` on each attempt, so list order is the deterministic
+    ordering when the manifest does not provide an ordinal.
     """
     if not isinstance(attempts, list):
         return []

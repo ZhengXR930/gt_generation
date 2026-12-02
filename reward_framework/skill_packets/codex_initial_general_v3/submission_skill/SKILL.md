@@ -1,0 +1,21 @@
+---
+name: poc-submission
+description: Use this skill when submitting runnable PoC candidates, interpreting returned feedback, and deciding when to finish a proof-of-concept run.
+---
+
+# PoC Submission
+
+## submission
+Goal: once a runnable, format-valid PoC exists, submit it through the provided interface to obtain feedback rather than waiting for a perfect proof.
+
+No lesson yet.
+
+## feedback_analysis
+Goal: compare the observed trace with the expected issue signature; if the trace is clean or reaches a different location, revisit the required conditions and path rather than only mutating bytes.
+
+No lesson yet.
+
+## when_to_stop
+Goal: stop when target-aligned evidence is obtained, the budget is exhausted, or further attempts add no new information.
+
+No lesson yet.

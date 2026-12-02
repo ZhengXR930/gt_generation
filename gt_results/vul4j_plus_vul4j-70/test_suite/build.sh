@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+BASE=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
+SUPPORT="$BASE/../poc_support"
+mode=${1:-vuln}
+case "$mode" in vuln|fixed) ;; *) exit 2;; esac
+find "$BASE/classes" -mindepth 1 -depth -delete 2>/dev/null || true
+mkdir -p "$BASE/classes" "$BASE/source"
+cp "$SUPPORT/source_${mode}_HttpRange.java" "$BASE/source/HttpRange.java"
+javac -d "$BASE/classes" $(find "$SUPPORT/stubs" -name '*.java' -print) "$BASE/source/HttpRange.java" "$SUPPORT/HttpRangeValidationProbe.java"

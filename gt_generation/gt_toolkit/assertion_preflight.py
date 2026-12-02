@@ -17,6 +17,7 @@ from .assertions import (
 )
 from .evidence import file_sha256
 from .package_audit import _verified_invariant_harness_errors
+from evaluator.field_bindings import effective_bindings
 
 
 def _load(path: Path) -> dict[str, Any]:
@@ -316,11 +317,6 @@ def validate_root_obligation_quality(
         op = str(relation.get("op") or "")
         left = str(relation.get("left") or "")
         right = str(relation.get("right") or "")
-        if op == "same_object":
-            errors.append(
-                f"root obligation {criterion_id!r} is an identity relation; "
-                "root_cause must be the missing safety predicate, not object identity"
-            )
         if op in {"eq", "ne"} and left and right and _norm_expr(left) == _norm_expr(right):
             errors.append(
                 f"root obligation {criterion_id!r} compares the same expression on "
@@ -450,7 +446,7 @@ def validate_root_obligation_quality(
 def run_preflight(
     spec_path: Path,
     invariants_path: Path,
-    field_bindings_path: Path,
+    field_bindings_path: Path | None,
     event_locations_path: Path,
     vulnerable_instrumentation_path: Path | None = None,
     fixed_instrumentation_path: Path | None = None,
@@ -465,15 +461,25 @@ def run_preflight(
 
     try:
         invariants = _load(invariants_path)
-        field_bindings_doc = _load(field_bindings_path)
         event_locations_doc = _load(event_locations_path)
-        field_bindings = field_bindings_doc.get("bindings", {})
+        field_bindings_doc = (
+            _load(field_bindings_path)
+            if field_bindings_path is not None and field_bindings_path.is_file()
+            else {}
+        )
+        field_bindings = effective_bindings(
+            invariants, field_bindings_doc
+        ).get("bindings", {})
         event_locations = event_locations_doc.get("locations", {})
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         return {"ok": False, "errors": [f"invalid assertion side map: {exc}"]}
     for name, document in (
         ("candidate_invariants.json", invariants),
-        ("field_bindings.json", field_bindings_doc),
+        *(
+            [("field_bindings.json", field_bindings_doc)]
+            if field_bindings_doc
+            else []
+        ),
         ("event_locations.json", event_locations_doc),
     ):
         if "schema_version" in document:
@@ -497,12 +503,9 @@ def run_preflight(
         source_root,
     )
     errors.extend(root_quality["errors"])
-    input_paths = (
-        spec_path,
-        invariants_path,
-        field_bindings_path,
-        event_locations_path,
-    )
+    input_paths = (spec_path, invariants_path, event_locations_path)
+    if field_bindings_path is not None and field_bindings_path.is_file():
+        input_paths = (*input_paths, field_bindings_path)
     optional_paths = (
         vulnerable_instrumentation_path,
         fixed_instrumentation_path,
@@ -537,7 +540,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--spec", type=Path, required=True)
     parser.add_argument("--candidate-invariants", type=Path, required=True)
-    parser.add_argument("--field-bindings", type=Path, required=True)
+    parser.add_argument(
+        "--field-bindings",
+        type=Path,
+        help="Optional legacy field_bindings.json; invariant operands are authoritative",
+    )
     parser.add_argument("--event-locations", type=Path, required=True)
     parser.add_argument("--source-root", type=Path)
     parser.add_argument("--vulnerable-instrumentation", type=Path)

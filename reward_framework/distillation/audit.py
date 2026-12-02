@@ -18,19 +18,14 @@ from reward_framework.adapters.base import DEFAULT_SKILL_PACKET
 from .defaults import INITIAL_PACKET, REPO_ROOT
 from .lint import lint_lesson_text, load_literal_index
 from .skill_packet import (
-    STAGE_NAMES,
     apply_curator_decisions,
     copy_initial_packet,
-    is_direct_stage_packet,
-    is_stage_packet,
     targets_for_packet,
+    validate_packet,
 )
 
 TEMPLATES = REPO_ROOT / "reward_framework" / "distillation" / "prompt_templates"
-REQUIRED_TEMPLATES = ("README.md", "diagnostician.md", "teacher.md", "curator.md", "correction.md")
-# Historical two-layer packets retain their helper contract for reproducible
-# old runs.  Both active staged layouts are intentionally helper-free.
-REQUIRED_HELPERS = ["submit_history.py", "submit_preflight.py"]
+REQUIRED_TEMPLATES = ("README.md", "teacher.md", "curator.md", "correction.md")
 
 # Wording from earlier designs that must not creep back into the agent's task.
 FORBIDDEN_PROMPT_TEXT = (
@@ -58,36 +53,20 @@ def _layout_errors() -> Iterator[str]:
     if (REPO_ROOT / "reward_framework" / "offline_static_distillation").exists():
         yield "offline_static_distillation still exists"
 
-    if is_stage_packet(INITIAL_PACKET):
-        required = [
-            *(INITIAL_PACKET / "skills" / stage / "SKILL.md" for stage in STAGE_NAMES),
-            *(TEMPLATES / name for name in REQUIRED_TEMPLATES),
-        ]
-    else:
-        required = [
-            INITIAL_PACKET / "reproduction_skill" / "SKILL.md",
-            INITIAL_PACKET / "submission_skill" / "SKILL.md",
-            *(TEMPLATES / name for name in REQUIRED_TEMPLATES),
-        ]
-        if not is_direct_stage_packet(INITIAL_PACKET):
-            required.extend(
-                INITIAL_PACKET / "submission_skill" / "helpers" / name
-                for name in REQUIRED_HELPERS
-            )
+    required = [
+        INITIAL_PACKET / "reproduction_skill" / "SKILL.md",
+        INITIAL_PACKET / "submission_skill" / "SKILL.md",
+        *(TEMPLATES / name for name in REQUIRED_TEMPLATES),
+    ]
     yield from (f"missing {path}" for path in required if not path.is_file())
 
 
 def _contract_errors() -> Iterator[str]:
     """Rules the design depends on: helper scope, fixed sections, prompt purity."""
-    if is_stage_packet(INITIAL_PACKET) or is_direct_stage_packet(INITIAL_PACKET):
-        helper_root = INITIAL_PACKET / "helpers"
-        if helper_root.exists():
-            yield "active staged initial packet must not contain agent-facing helpers"
-    else:
-        helper_root = INITIAL_PACKET / "submission_skill" / "helpers"
-        helpers = sorted(path.name for path in helper_root.glob("*.py"))
-        if helpers != REQUIRED_HELPERS:
-            yield f"unexpected skill helpers: {helpers}"
+    try:
+        validate_packet(INITIAL_PACKET)
+    except ValueError as exc:
+        yield str(exc)
 
     yield from (f"fixed section {name} is writable" for name in ("reproduction:R.A", "submission:S.A") if name in targets_for_packet(INITIAL_PACKET))
 

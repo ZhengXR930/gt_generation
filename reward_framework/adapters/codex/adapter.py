@@ -30,5 +30,7 @@ def build_command(request: RewardRequest) -> RewardCommand:
         args += ["--workspace-installer", INSTALLER]
     if request.reasoning_effort:
         args += ["--codex-reasoning-effort", request.reasoning_effort]
+    if request.codex_native_app_server:
+        args += ["--codex-native-app-server"]
     args += list(request.extra_args)
     return RewardCommand(NAME, tuple(args), env=reward_environment(request))

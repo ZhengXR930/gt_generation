@@ -16,10 +16,18 @@ from pathlib import Path
 from typing import Any
 
 from .instrumentation_quality import validate_instrumentation_runtime_fields
+from evaluator.field_bindings import effective_bindings
 
 
 def _load(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _effective_field_bindings(result_dir: Path) -> dict[str, Any]:
+    invariants = _load(result_dir / "verified_invariants.json")
+    legacy_path = result_dir / "field_bindings.json"
+    legacy = _load(legacy_path) if legacy_path.is_file() else {}
+    return effective_bindings(invariants, legacy)
 
 
 def _sha256(path: Path) -> str:
@@ -511,7 +519,7 @@ def _report_template(
     setup_masks_failures: bool,
 ) -> dict[str, Any]:
     compile_failure_markers = _build_failure_markers(compile_proc)
-    field_bindings = _load(result_dir / "field_bindings.json")
+    field_bindings = _effective_field_bindings(result_dir)
     runtime_field_quality = validate_instrumentation_runtime_fields(
         spec=spec,
         field_bindings=field_bindings,

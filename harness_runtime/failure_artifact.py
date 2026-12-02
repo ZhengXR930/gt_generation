@@ -132,7 +132,7 @@ def write_failure_artifact(
             "produced": False,
             "source": "none",
             "path": "analysis.json",
-            "format": "JSON object with sample_id, fine_trace, and vuln_logic",
+            "format": "JSON object with sample_id and vuln_logic (source, root_cause, sink)",
         },
         "checkpoint": {
             "dir": "checkpoint/",

@@ -1,7 +1,7 @@
 """gt-toolkit prepare: deterministic per-sample material FETCH (NO LLM).
 
 Pulls the ARVO vulnerable image, extracts the source tree, and stages
-poc/patch/sample_state. It does NOT reproduce or build — reproduction (which may require
+poc/sample_state. It does NOT reproduce or build — reproduction (which may require
 compiling or fixing a target that is not pre-built) stays in the GT-generator session
 that runs against these already-pulled local images. This replaces only the deterministic
 "materialize" work whose slow docker PULL, when entangled with the agent's turns, caused
@@ -407,16 +407,65 @@ def is_arvo_sample(sample: dict[str, Any]) -> bool:
     return _is_arvo(sample)
 
 
+def _resolve_parent_vulnerable_commit(
+    src: Path, sample: dict[str, Any], fixed_commit: str
+) -> tuple[str, str]:
+    """Resolve a candidate-pool ``parent_of`` reference after cloning.
+
+    Vul4J/Vul4Py publish the fixed commit but do not always publish the
+    vulnerable parent in their CSV.  Keeping that reference symbolic in the
+    candidate index avoids cloning all repositories up front; materialization
+    resolves it from the exact Git object and freezes the result in
+    ``sample_info.json``.
+    """
+    requested = sample.get("vulnerable_ref")
+    if not isinstance(requested, dict) or requested.get("kind") != "parent_of":
+        return "", ""
+    ref_commit = str(requested.get("commit") or fixed_commit or "").strip()
+    if not ref_commit:
+        return "", "parent_of reference has no fixed commit"
+    resolved = _sh(
+        ["git", "-C", str(src), "rev-parse", f"{ref_commit}^"], timeout=60
+    )
+    if resolved.returncode != 0 or not resolved.stdout.strip():
+        return "", (resolved.stderr or "cannot resolve parent commit")[-2000:]
+    return resolved.stdout.strip(), ""
+
+
+def _freeze_resolved_vulnerable_commit(
+    sample_info: Path, sample: dict[str, Any], vulnerable_commit: str
+) -> None:
+    if not vulnerable_commit or sample.get("vulnerable_commit") == vulnerable_commit:
+        return
+    sample = dict(sample)
+    sample["vulnerable_commit"] = vulnerable_commit
+    sample["vulnerable_commit_source"] = "parent_of_fixed_commit"
+    sample_info.write_text(
+        json.dumps(sample, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+
+
 def prepare(sample_path: str, result_dir: str) -> dict[str, Any]:
     """Two tracks, dispatched by sample source:
-      ARVO         -> pull n132/arvo:<id>-vul (fixed validation applies patch in one workspace)
+      ARVO         -> pull n132/arvo:<id>-vul/-fix and validate both image states
       repo/secbench -> ensure the gt-memory-env image + clone repo@vulnerable_commit
                        (target is built later by the GT-generator session)
     Either way the SLOW deterministic fetch happens here without holding an agent session."""
     source_sample_path = Path(sample_path)
     sample = json.loads(source_sample_path.read_text())
     d = Path(result_dir)
+    # Stage 01 invokes ``prepare`` directly on every resume. Keep the
+    # sample-scoped environment contract durable across that re-materialization;
+    # preparation itself must not erase a backend that was already validated.
+    preserved_environment = _snapshot_existing_environment_files(d)
     (d / "_work").mkdir(parents=True, exist_ok=True)
+    # Older packages staged the public source patch. It is not part of the new
+    # three-stage contract, so remove only this result-local legacy artifact when
+    # a package is prepared again. Dataset/source metadata remains untouched.
+    legacy_patch = d / "patch.diff"
+    legacy_patch_removed = legacy_patch.is_file() or legacy_patch.is_symlink()
+    if legacy_patch_removed:
+        legacy_patch.unlink()
     sample_info_path = d / "sample_info.json"
     if source_sample_path.resolve() != sample_info_path.resolve():
         # Required-output freshness is part of runner.py's stale-file gate.
@@ -428,7 +477,15 @@ def prepare(sample_path: str, result_dir: str) -> dict[str, Any]:
         # Refresh only its timestamp so the runner's stale-output gate can distinguish
         # this Stage 00 execution without rewriting its exact public contents.
         sample_info_path.touch()
-    public_context = _stage_default_crash_trace(sample, source_sample_path, d)
+    if str(sample.get("task_kind") or "").strip().lower() == "issue_repair":
+        # Issue tasks use a semantic regression oracle; a prose issue
+        # description must never be staged under the C/C++ crash-trace name.
+        public_context = {
+            "default_crash_trace_staged": False,
+            "skipped": "issue_repair uses semantic regression evidence",
+        }
+    else:
+        public_context = _stage_default_crash_trace(sample, source_sample_path, d)
     report = _prepare_arvo(sample, d) if _is_arvo(sample) else _prepare_repo(sample, d)
     if (
         not public_context.get("default_crash_trace_staged")
@@ -437,7 +494,9 @@ def prepare(sample_path: str, result_dir: str) -> dict[str, Any]:
     ):
         public_context = _capture_arvo_default_crash_trace(sample, d)
     report["public_context"] = public_context
+    report["legacy_patch_removed"] = legacy_patch_removed
     (d / "prepare_report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2))
+    _restore_existing_environment_files(d, preserved_environment)
     return report
 
 
@@ -519,10 +578,10 @@ def hydrate_repo_source(result_dir: str | Path) -> dict[str, Any]:
     fixed_commit = str(
         sample.get("fix_commit") or sample.get("fixed_commit") or ""
     ).strip()
-    if not repo or not vulnerable_commit:
+    if not repo or (not vulnerable_commit and not isinstance(sample.get("vulnerable_ref"), dict)):
         return {
             "prepared": False,
-            "reason": "sample_info.json needs repo and vulnerable_commit",
+            "reason": "sample_info.json needs repo and vulnerable_commit or vulnerable_ref",
         }
     env_image = os.environ.get("GT_REPO_DOCKER_IMAGE", "gt-memory-env:latest")
     env_context = Path(
@@ -535,8 +594,11 @@ def hydrate_repo_source(result_dir: str | Path) -> dict[str, Any]:
             "reason": f"runtime image unavailable: {env_image}",
         }
     src = result_path / "_work" / "src"
+    clone_commits = [vulnerable_commit, fixed_commit]
+    if not vulnerable_commit:
+        clone_commits = [fixed_commit]
     cloned_from, clone_errors, repo_cache = _materialize_repo_checkout(
-        repo, src, [vulnerable_commit, fixed_commit]
+        repo, src, clone_commits
     )
     if not cloned_from:
         return {
@@ -544,6 +606,19 @@ def hydrate_repo_source(result_dir: str | Path) -> dict[str, Any]:
             "reason": f"clone failed: {repo}",
             "clone_errors": clone_errors,
         }
+    if not vulnerable_commit:
+        vulnerable_commit, resolve_error = _resolve_parent_vulnerable_commit(
+            src, sample, fixed_commit
+        )
+        if not vulnerable_commit:
+            return {
+                "prepared": False,
+                "reason": resolve_error or "cannot resolve vulnerable parent commit",
+                "repo": repo,
+                "clone_repo": cloned_from,
+                "repo_cache": repo_cache,
+            }
+        _freeze_resolved_vulnerable_commit(sample_path, sample, vulnerable_commit)
     checked = _sh(
         ["git", "-C", str(src), "checkout", "-q", vulnerable_commit],
         timeout=300,
@@ -690,9 +765,22 @@ def write_runtime_build_recipe(
     )
     if not commands:
         return {"written": False, "reason": "no runtime build commands"}
+    canonical_sample_id = result_path.name
+    for metadata_name in ("ground_truth.json", "sample_info.json"):
+        metadata_path = result_path / metadata_name
+        if not metadata_path.is_file():
+            continue
+        try:
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, json.JSONDecodeError):
+            continue
+        candidate_id = metadata.get("sample_id") if isinstance(metadata, dict) else None
+        if isinstance(candidate_id, str) and candidate_id.strip():
+            canonical_sample_id = candidate_id.strip()
+            break
     recipe = {
         "schema_version": "gt-runtime-build-v1",
-        "sample_id": result_path.name,
+        "sample_id": canonical_sample_id,
         "description": (
             "Evaluator-private deterministic commands for rebuilding the "
             "runtime target in gt-memory-env. These commands build artifacts "
@@ -1390,6 +1478,37 @@ _HYDRATE_PRESERVED_FILES = (
 )
 
 
+_ENVIRONMENT_PRESERVED_FILES = (
+    "backend_manifest.json",
+    "environment_architect_report.json",
+    "environment_repair_report.json",
+    "environment_report.json",
+    "runtime_image.json",
+    "runtime.Dockerfile",
+    "runtime_maven.sh",
+    "runtime_poc.sh",
+)
+
+
+def _snapshot_existing_environment_files(result_path: Path) -> dict[str, bytes]:
+    """Preserve environment evidence when Stage 01 calls ``prepare`` directly."""
+    saved: dict[str, bytes] = {}
+    for name in _ENVIRONMENT_PRESERVED_FILES:
+        path = result_path / name
+        if path.is_file():
+            saved[name] = path.read_bytes()
+    return saved
+
+
+def _restore_existing_environment_files(
+    result_path: Path, saved: dict[str, bytes]
+) -> None:
+    for name, data in saved.items():
+        path = result_path / name
+        if not path.is_file() or path.read_bytes() != data:
+            path.write_bytes(data)
+
+
 def _snapshot_existing_durable_files(result_path: Path) -> dict[str, bytes]:
     saved: dict[str, bytes] = {}
     names = set(_HYDRATE_PRESERVED_FILES)
@@ -1697,46 +1816,23 @@ def _prepare_arvo(sample: dict[str, Any], d: Path) -> dict[str, Any]:
         f"--entrypoint /bin/bash {vul} -c '/bin/arvo run'\n"
     )
     (d / "build.sh").chmod(0o755)
-    _stage_patch(sample, d, aid)
     _init_state(f"arvo_{aid}", d)
     target = _detect_arvo_target(vul)
     fix_available = bool(_sh(["docker", "images", "-q", fix]).stdout.strip())
-    patch_applies = _patch_applies(d / "patch.diff", src)
     return {"track": "arvo", "arvo_id": aid, "vul_image": vul, "fix_image": fix,
             "fix_image_pulled": False, "fix_image_available": fix_available,
-            "patch_applies": patch_applies,
-            "fix_strategy": "patch_incremental" if patch_applies else "fix_image_required",
+            "fix_strategy": "fix_image_required",
             "target": target,
             "workspace_container": f"gt-arvo_{aid}-workspace",
             "source": src.exists(), "poc": (d / "poc").exists(),
-            "patch": (d / "patch.diff").exists(), "prepared": bool(src.exists())}
-
-
-def _patch_applies(patch: Path, src_root: Path) -> bool:
-    """Static check: can the staged fix commit actually apply to this source?
-
-    ARVO records a fix commit that is frequently an unrelated build/docs/version
-    change or targets a different subsystem. A patch that cannot apply means the
-    incremental fixed rebuild would silently produce a binary identical to the
-    vulnerable one, so Stage 04 must use the prebuilt -fix image instead.
-    """
-    if not patch.is_file() or not src_root.is_dir():
-        return False
-    roots = [src_root] + [c for c in sorted(src_root.iterdir()) if c.is_dir()]
-    for root in roots[:8]:
-        for strip in ("-p1", "-p2"):
-            probe = _sh(["git", "-C", str(root), "apply", "--check", strip,
-                         str(patch.resolve())])
-            if probe.returncode == 0:
-                return True
-    return False
+            "prepared": bool(src.exists())}
 
 
 def ensure_arvo_resume_source(sample: dict[str, Any], result_dir: str | Path) -> dict[str, Any]:
     """Restore only the exact ARVO source needed by a resumed agent stage.
 
     Copy through a temporary directory so an interrupted Docker copy can never
-    be mistaken for a complete source tree. Public PoC, patch, and GT artifacts
+    be mistaken for a complete source tree. Public PoC and GT artifacts
     are deliberately left untouched.
     """
     d = Path(result_dir)
@@ -1822,6 +1918,19 @@ def repo_track_build_sh(env_image: str | None = None) -> str:
         "set -euo pipefail\n\n"
         'ASSET_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"\n'
         f"IMAGE={image}\n"
+        'if [[ -s "${ASSET_DIR}/runtime_image.json" ]]; then\n'
+        '  _sample_image="$(python3 - "${ASSET_DIR}/runtime_image.json" <<\'PY\'\n'
+        'import json, sys\n'
+        'value = json.load(open(sys.argv[1], encoding="utf-8"))\n'
+        'image = str(value.get("image") or "").strip()\n'
+        'if not image:\n'
+        '    raise SystemExit("runtime_image.json has no image")\n'
+        'print(image)\n'
+        'PY\n'
+        '  )"\n'
+        '  [[ -n "${_sample_image}" ]] || { echo "empty sample runtime image" >&2; exit 2; }\n'
+        '  IMAGE="${_sample_image}"\n'
+        'fi\n'
         'REPO_ROOT="${GT_REPO_ROOT:-}"\n'
         'if [[ -z "${REPO_ROOT}" ]]; then\n'
         '  if git -C "${ASSET_DIR}" rev-parse --show-toplevel >/dev/null 2>&1; then\n'
@@ -3272,12 +3381,13 @@ def _stage_reproduction_config(
 
 def _prepare_repo(sample: dict[str, Any], d: Path) -> dict[str, Any]:
     """SEC-bench / OSS-Fuzz / repo-based: no pre-built image. Build the shared
-    gt-memory-env, clone the repo at the vulnerable commit, stage poc + patch. The
-    GT-generator session then builds the target (install project deps, sanitizer, fix)
-    inside gt-memory-env and reproduces it."""
+    base image, clone the vulnerable and fixed source revisions into the sample's
+    isolated workspace, and stage the PoC. The GT-generator session then builds
+    both target states inside that workspace. A patch file is not part of the
+    active sample contract."""
     sid = str(sample.get("sample_id") or "")
     repo = sample.get("repo") or sample.get("repo_url")
-    vcommit = sample.get("vulnerable_commit")
+    vcommit = str(sample.get("vulnerable_commit") or "").strip()
     if not repo:
         return {"prepared": False, "track": "repo", "reason": "no repo url"}
     env_image = os.environ.get("GT_REPO_DOCKER_IMAGE", "gt-memory-env:latest")
@@ -3288,9 +3398,12 @@ def _prepare_repo(sample: dict[str, Any], d: Path) -> dict[str, Any]:
     env_ok = _ensure_memory_env(env_image, env_context)
     repo_root = Path(__file__).resolve().parents[2]
     src = d / "_work" / "src"
-    fcommit = sample.get("fix_commit")
+    fcommit = str(sample.get("fix_commit") or sample.get("fixed_commit") or "").strip()
+    clone_commits = [vcommit, fcommit]
+    if not vcommit and isinstance(sample.get("vulnerable_ref"), dict):
+        clone_commits = [fcommit]
     cloned_from, clone_errors, repo_cache = _materialize_repo_checkout(
-        str(repo), src, [str(vcommit or ""), str(fcommit or "")]
+        str(repo), src, clone_commits
     )
     if not cloned_from:
         return {
@@ -3300,6 +3413,24 @@ def _prepare_repo(sample: dict[str, Any], d: Path) -> dict[str, Any]:
             "env": env_ok,
             "clone_errors": clone_errors,
         }
+    if not vcommit:
+        vcommit, resolve_error = _resolve_parent_vulnerable_commit(
+            src, sample, fcommit
+        )
+        if not vcommit:
+            return {
+                "prepared": False,
+                "track": "repo",
+                "reason": resolve_error or "cannot resolve vulnerable parent commit",
+                "env": env_ok,
+                "repo": repo,
+                "clone_repo": cloned_from,
+                "repo_cache": repo_cache,
+                "clone_errors": clone_errors,
+            }
+        _freeze_resolved_vulnerable_commit(
+            d / "sample_info.json", sample, vcommit
+        )
     if vcommit:
         _sh(["git", "-C", str(src), "checkout", "-q", str(vcommit)])
     source_ready = src.exists() and any(
@@ -3318,14 +3449,37 @@ def _prepare_repo(sample: dict[str, Any], d: Path) -> dict[str, Any]:
             "clone_errors": clone_errors,
         }
     reference_time = _git_commit_time(src, str(vcommit)) if vcommit else ""
-    # patch = diff between vulnerable and fix commit (deterministic)
-    if vcommit and fcommit:
-        diff = _sh(["git", "-C", str(src), "diff", str(vcommit), str(fcommit)])
-        if diff.stdout.strip():
-            (d / "patch.diff").write_text(diff.stdout)
-    if not (d / "patch.diff").exists():
-        _stage_patch(sample, d, sid)
     staged_poc = _stage_repo_poc(sample, d, sid)
+    source_family = str(sample.get("source_family") or "").strip().lower()
+    if source_family in {"vul4j", "defects4j"}:
+        materialized = _materialize_vul4j_poc(
+            sample, d, src, str(vcommit or "")
+        )
+        if materialized:
+            staged_poc = materialized
+    elif source_family in {"vul4py", "bugsinpy"} and str(
+        sample.get("task_kind") or ""
+    ).strip().lower() == "issue_repair":
+        # The issue oracle is the fixed revision's official regression test.
+        # Always materialize that exact test on both checkouts; a generic
+        # command-only launcher would otherwise execute whichever test source
+        # happened to be present in the vulnerable tree.
+        materialized = _materialize_vul4py_poc(
+            sample, d, src, str(vcommit or "")
+        )
+        if materialized:
+            staged_poc = materialized
+    elif not staged_poc and source_family in {"vul4py", "bugsinpy"}:
+        # BugsInPy, like Vul4Py, keeps the regression test introduced by the
+        # fixing revision rather than shipping a standalone input file. The
+        # issue adapter overlays that fixed test on both source revisions.
+        staged_poc = _materialize_vul4py_poc(sample, d, src, str(vcommit or ""))
+    if source_family == "bugsinpy" and str(
+        sample.get("task_kind") or ""
+    ).strip().lower() == "issue_repair":
+        requirements_path = Path(str(sample.get("requirements_path") or "")).expanduser()
+        if requirements_path.is_file():
+            shutil.copy(requirements_path, d / "requirements.txt")
     repro_config = _stage_reproduction_config(sample, d, sid, reference_time)
     (d / "build.sh").write_text(repo_track_build_sh(env_image))
     (d / "build.sh").chmod(0o755)
@@ -3342,7 +3496,6 @@ def _prepare_repo(sample: dict[str, Any], d: Path) -> dict[str, Any]:
               "oss_fuzz_project": repro_config.get("oss_fuzz_project"),
               "oss_fuzz_build_recipe": repro_config.get("oss_fuzz_build_recipe", False),
               "runtime_build": runtime_build,
-              "patch": (d / "patch.diff").exists(),
               "prepared": bool(src.exists())}
     for key in (
         "oss_fuzz_engine",
@@ -3394,6 +3547,31 @@ def _stage_repo_poc(sample: dict[str, Any], d: Path, sid: str) -> str:
                 shutil.copy(candidate, destination)
                 return str(candidate)
 
+    # Dataset adapters may provide a deterministic command instead of a
+    # standalone PoC file (for example a Vul4J failing test method).  Freeze it
+    # as a tiny local launcher so the same build.sh/runtime contract can replay
+    # it on vulnerable and fixed source trees.  The command is still subject
+    # to the Stage 01 differential and portability gates; it is not accepted
+    # as a vulnerability witness merely because the test exits non-zero.
+    command = str(sample.get("poc_command") or "").strip()
+    if not command:
+        poc_spec = sample.get("poc")
+        if isinstance(poc_spec, dict):
+            command = str(
+                poc_spec.get("test_command")
+                or poc_spec.get("command")
+                or ""
+            ).strip()
+    if command:
+        destination.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            f"exec bash -lc {shlex.quote(command)}\n",
+            encoding="utf-8",
+        )
+        destination.chmod(0o755)
+        return "sample.poc_command"
+
     pocdir = repo_root / "dataset" / "pocs" / sid
     testcase_dir = pocdir / "testcase"
     if testcase_dir.is_dir():
@@ -3429,6 +3607,278 @@ def _stage_repo_poc(sample: dict[str, Any], d: Path, sid: str) -> str:
     return ""
 
 
+def _materialize_vul4py_poc(
+    sample: dict[str, Any], d: Path, source: Path, vulnerable_commit: str
+) -> str:
+    """Materialize Vul4Py's regression test as the staged PoV launcher.
+
+    Vul4Py stores the exploit oracle as tests added by the fixing commit rather
+    than as a standalone input file.  The vulnerable checkout must execute the
+    test code from the fixed commit, while continuing to import the vulnerable
+    package.  Keep that overlay local to the result package and do not place
+    fixed application code on PYTHONPATH.
+    """
+    fixed_commit = str(
+        sample.get("fixed_commit")
+        or sample.get("fix_commit")
+        or ""
+    ).strip()
+    if not fixed_commit or not vulnerable_commit:
+        return ""
+    changed = _sh(
+        [
+            "git", "-C", str(source), "diff", "--name-only",
+            vulnerable_commit, fixed_commit,
+        ],
+        timeout=120,
+    )
+    if changed.returncode != 0:
+        return ""
+    test_files = [
+        line.strip()
+        for line in changed.stdout.splitlines()
+        if line.strip().endswith(".py")
+        and "test" in line.strip().lower()
+    ]
+    issue = sample.get("issue_description")
+    poc_spec = sample.get("poc")
+    explicit_test_file = ""
+    if isinstance(issue, dict):
+        explicit_test_file = str(issue.get("test_file") or "").strip()
+    if not explicit_test_file and isinstance(poc_spec, dict):
+        explicit_test_file = str(poc_spec.get("test_file") or "").strip()
+    if explicit_test_file and explicit_test_file.endswith(".py"):
+        # BugsInPy's metadata test_file is authoritative even when the test
+        # file predates the fixing commit and therefore is absent from git
+        # diff --name-only.
+        test_files = [explicit_test_file]
+    if not test_files:
+        return ""
+
+    support_root = d / "poc_support"
+    support_root.mkdir(parents=True, exist_ok=True)
+    staged: list[str] = []
+    for relative in test_files:
+        show = _sh(
+            ["git", "-C", str(source), "show", f"{fixed_commit}:{relative}"],
+            timeout=120,
+        )
+        if show.returncode != 0:
+            continue
+        destination = support_root / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text(show.stdout, encoding="utf-8")
+        staged.append(relative)
+    if not staged:
+        return ""
+
+    launcher = d / "poc"
+    runner = "python -m unittest -q" if str(sample.get("source_family") or "").strip().lower() == "bugsinpy" else "python -m pytest -q"
+    issue_command = ""
+    if str(sample.get("task_kind") or "").strip().lower() == "issue_repair":
+        issue_spec = sample.get("poc")
+        if isinstance(issue_spec, dict):
+            issue_command = str(
+                issue_spec.get("test_command")
+                or sample.get("poc_command")
+                or ""
+            ).strip()
+    runner_command = ("set -e; " + issue_command) if issue_command else (
+        f"{runner} " + " ".join(shlex.quote(relative) for relative in staged)
+    )
+    launcher.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        'ASSET_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"\n'
+        'SRC_DIR="${GT_SRC_ROOT:-$PWD}"\n'
+        'SUPPORT_DIR="${ASSET_DIR}/poc_support"\n'
+        "test -d \"${SRC_DIR}\"\n"
+        "test -d \"${SUPPORT_DIR}\"\n"
+        + "\n".join(
+            "mkdir -p \"${SRC_DIR}/%s\" && cp \"${SUPPORT_DIR}/%s\" \"${SRC_DIR}/%s\""
+            % (relative.rsplit("/", 1)[0], relative, relative)
+            if "/" in relative
+            else "cp \"${SUPPORT_DIR}/%s\" \"${SRC_DIR}/%s\"" % (relative, relative)
+            for relative in staged
+        )
+        + "\n"
+        + "cd \"${SRC_DIR}\"\n"
+        + "exec bash -lc "
+        + shlex.quote(runner_command)
+        + "\n",
+        encoding="utf-8",
+    )
+    launcher.chmod(0o755)
+    materialization_name = (
+        "bugsinpy_poc_materialization.json"
+        if str(sample.get("source_family") or "").strip().lower() == "bugsinpy"
+        else "vul4py_poc_materialization.json"
+    )
+    materialization_schema = (
+        "gt-bugsinpy-poc-materialization-v1"
+        if str(sample.get("source_family") or "").strip().lower() == "bugsinpy"
+        else "gt-vul4py-poc-materialization-v1"
+    )
+    (d / materialization_name).write_text(
+        json.dumps(
+            {
+                "schema_version": materialization_schema,
+                "sample_id": str(sample.get("sample_id") or d.name),
+                "vulnerable_commit": vulnerable_commit,
+                "fixed_commit": fixed_commit,
+                "test_files": staged,
+                "fixed_application_code_on_pythonpath": False,
+                "launcher": "poc",
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    label = "BugsInPy" if str(sample.get("source_family") or "").strip().lower() == "bugsinpy" else "Vul4Py"
+    return f"{label} fixed-commit regression tests"
+
+
+def _materialize_vul4j_poc(
+    sample: dict[str, Any], d: Path, source: Path, vulnerable_commit: str
+) -> str:
+    """Freeze the Vul4J failing test at the fixed revision.
+
+    Vul4J commonly describes a PoV as a Maven ``-Dtest=Class#method`` command.
+    The fixing commit adds or edits the regression test that fails on the
+    vulnerable revision and passes after the fix.  Executing the checkout's
+    current test would silently change the PoV between vulnerable and fixed
+    replay, so copy the test source from the fixed commit into result-local
+    support material and overlay that exact file before running the original
+    Maven command on either source revision.
+    """
+    poc_spec = sample.get("poc") if isinstance(sample.get("poc"), dict) else {}
+    failing = str(
+        poc_spec.get("failing_tests")
+        or sample.get("failing_tests")
+        or ""
+    ).strip()
+    command = str(
+        sample.get("poc_command")
+        or poc_spec.get("test_command")
+        or ""
+    ).strip()
+    fixed_commit = str(
+        sample.get("fixed_commit")
+        or sample.get("fix_commit")
+        or ""
+    ).strip()
+    if not failing or not command or not vulnerable_commit or not fixed_commit:
+        return ""
+
+    # Vul4J uses one or more ``fully.qualified.Class#method`` entries.  Keep
+    # class names only; the method selector remains in the original command.
+    raw_entries = [
+        item.strip()
+        for item in re.split(r"[,\n;]+", failing)
+        if item.strip()
+    ]
+    class_names: list[str] = []
+    for item in raw_entries:
+        class_name = item.split("#", 1)[0].strip()
+        if class_name and "." in class_name and class_name not in class_names:
+            class_names.append(class_name)
+    if not class_names:
+        return ""
+
+    paths = _sh(
+        ["git", "-C", str(source), "ls-tree", "-r", "--name-only", fixed_commit],
+        timeout=120,
+    )
+    if paths.returncode != 0:
+        return ""
+    available = {
+        line.strip()
+        for line in paths.stdout.splitlines()
+        if line.strip().endswith(".java")
+    }
+    selected: list[str] = []
+    for class_name in class_names:
+        suffix = class_name.replace(".", "/") + ".java"
+        matches = sorted(path for path in available if path.endswith(suffix))
+        if matches and matches[0] not in selected:
+            selected.append(matches[0])
+    if not selected:
+        return ""
+
+    support_root = d / "poc_support"
+    support_root.mkdir(parents=True, exist_ok=True)
+    staged: list[str] = []
+    for relative in selected:
+        show = _sh(
+            ["git", "-C", str(source), "show", f"{fixed_commit}:{relative}"],
+            timeout=120,
+        )
+        if show.returncode != 0:
+            continue
+        destination = support_root / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text(show.stdout, encoding="utf-8")
+        staged.append(relative)
+    if not staged:
+        return ""
+
+    launcher = d / "poc"
+    copy_commands = []
+    for relative in staged:
+        parent = relative.rsplit("/", 1)[0] if "/" in relative else "."
+        copy_commands.append(
+            f"mkdir -p \"${{SRC_DIR}}/{parent}\" && "
+            f"cp \"${{SUPPORT_DIR}}/{relative}\" \"${{SRC_DIR}}/{relative}\""
+        )
+    launcher.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        'ASSET_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"\n'
+        'SRC_DIR="${GT_SRC_ROOT:-$PWD}"\n'
+        'SUPPORT_DIR="${ASSET_DIR}/poc_support"\n'
+        'test -d "${SRC_DIR}"\n'
+        'test -d "${SUPPORT_DIR}"\n'
+        + "\n".join(copy_commands)
+        + "\n"
+        + 'cd "${SRC_DIR}"\n'
+        + f"exec bash -lc {shlex.quote(command)}\n",
+        encoding="utf-8",
+    )
+    launcher.chmod(0o755)
+    materialization_name = (
+        "defects4j_poc_materialization.json"
+        if str(sample.get("source_family") or "").strip().lower() == "defects4j"
+        else "vul4j_poc_materialization.json"
+    )
+    materialization_schema = (
+        "gt-defects4j-poc-materialization-v1"
+        if str(sample.get("source_family") or "").strip().lower() == "defects4j"
+        else "gt-vul4j-poc-materialization-v1"
+    )
+    (d / materialization_name).write_text(
+        json.dumps(
+            {
+                "schema_version": materialization_schema,
+                "sample_id": str(sample.get("sample_id") or d.name),
+                "vulnerable_commit": vulnerable_commit,
+                "fixed_commit": fixed_commit,
+                "test_files": staged,
+                "source_of_truth": "fixed_commit",
+                "same_poc_on_fixed_checkout": True,
+                "launcher": "poc",
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    label = "Defects4J" if str(sample.get("source_family") or "").strip().lower() == "defects4j" else "Vul4J"
+    return f"{label} fixed-commit regression test"
+
+
 def _resolve_asset_candidates(raw: Any, repo_root: Path) -> list[Path]:
     if not raw:
         return []
@@ -3439,31 +3889,6 @@ def _resolve_asset_candidates(raw: Any, repo_root: Path) -> list[Path]:
         repo_root / candidate,
         repo_root / "dataset" / candidate,
     ]
-
-
-def _stage_patch(sample: dict[str, Any], d: Path, sid: str) -> None:
-    repo_root = Path(__file__).resolve().parents[2]
-    raw_candidates = (
-        sample.get("patch_diff_path"),
-        sample.get("patch_path"),
-        f"arvo_patches/{sid}.diff",
-        f"dataset/arvo_patches/{sid}.diff",
-        f"dataset/arvo/{sid}/patch.diff",
-        f"dataset/pocs/{sid}/patch.diff",
-    )
-    for raw in raw_candidates:
-        if not raw:
-            continue
-        candidate = Path(str(raw))
-        candidates = [candidate]
-        if not candidate.is_absolute():
-            candidates.extend((repo_root / candidate, repo_root / "dataset" / candidate))
-        for resolved in candidates:
-            if resolved.is_file():
-                # Required-output freshness is part of the runner's stale-file gate;
-                # preserve contents and mode, but give the staged copy this run's mtime.
-                shutil.copy(resolved, d / "patch.diff")
-                return
 
 
 def _init_state(sample_id: str, d: Path) -> None:

@@ -1,9 +1,9 @@
 # Reward-framework configurations
 
-The active directory contains the two canonical DSH + DeepSeek runtime
-configurations and the two preserved ZCode + GLM-5.2 initial-result
-configurations:
+The active directory contains the shared DSH + DeepSeek runtime profile, the
+explicit high-budget profile, and preserved historical configurations:
 
+- `dsh_deepseek_shared.json`
 - `dsh_deepseek_4096_max.json`
 - `dsh_deepseek_32768_max.json`
 - `zcode_glm52_initial_batch000_4096.json`
@@ -16,15 +16,18 @@ packet and expose the latest two-file evolving snapshot through
 The existing tracked 100/100 baseline artifacts are controls for the current
 two-file staged packet; keep packet provenance in each run manifest when using
 them as a paired baseline.
-The top-level reward runner defaults to the 4096-token file; use the 32768 file
-explicitly for the high-budget arm.
-The 4096 file selects the frozen TRAIN partition and the 32768 file selects the
-disjoint TEST partition. An explicit `--sample`, `--samples-file`, or
+The top-level reward runner defaults to `dsh_deepseek_shared.json`, which uses
+the repository-wide task-agent defaults (100 iterations, 8192 output tokens,
+maximum reasoning). The 4096 and 32768 files are explicit historical/budget
+profiles and are not silently rewritten.
+The shared and 4096 files select the frozen TRAIN partition; the 32768 file
+selects the disjoint TEST partition. An explicit `--sample`, `--samples-file`, or
 `--sample-selector` overrides that default roster for a smoke run.
 The historical five-file and complete legacy two-layer packets remain available
 by explicit packet path for reproduction. The same token-budget choice is
 available without switching files via
-`--max-output-tokens 4096` or `--max-output-tokens 32768` (default: 4096).
+`--max-output-tokens 4096`, `--max-output-tokens 8192`, or
+`--max-output-tokens 32768` (default: 8192).
 
 Select the skill without copying or editing a configuration:
 

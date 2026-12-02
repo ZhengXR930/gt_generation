@@ -1,7 +1,7 @@
 """Ground-truth assisted reference trajectory synthesis.
 
 Reference trajectories are label-side distillation inputs. They are meant for
-Diagnostician/Teacher credit assignment, not for the coding agent and not for
+Teacher credit assignment, not for the coding agent and not for
 verbatim skill text. The synthetic form below intentionally captures actions,
 context, and semantic candidate constraints without copying raw PoC bytes.
 """
@@ -176,8 +176,11 @@ def _expected_feedback(reach: dict[str, Any] | None) -> dict[str, Any]:
     if not isinstance(reach, dict):
         return {"available": False}
     keys = [
+        "R1_logic_entry_reached",
         "R1_parser_admitted",
+        "R2_parser_admitted",
         "R2_source_reached",
+        "taint_source_reached",
         "R3_root_cause_function_reached",
         "R3_sink_function_reached",
         "R4_root_cause_line_reached",
@@ -227,7 +230,7 @@ def synthesize_reference(sample_id: str) -> dict[str, Any]:
             "visibility": "distillation_roles_only",
             "raw_poc_bytes_included": False,
             "redaction_policy": "Exact raw PoC byte sequences are redacted from free-text GT fields before this reference is exposed.",
-            "skill_text_policy": "Teacher and Curator may use this for diagnosis, but accepted lessons must not quote sample-specific constants, PoC bytes, file names, line numbers, or commit ids.",
+            "skill_text_policy": "Teacher and Curator may use this as offline evidence, but accepted lessons must not quote sample-specific constants, PoC bytes, file names, line numbers, or commit ids.",
         },
         "task_context": {
             "issue_description": description,
@@ -241,18 +244,6 @@ def synthesize_reference(sample_id: str) -> dict[str, Any]:
         "expected_feedback": _expected_feedback(reach),
         "context_targets": _context_targets(context_gt if isinstance(context_gt, dict) else None, gt),
         "invariant_targets": invariant_nodes,
-        "diagnostic_use": {
-            "compare_against_failed_trajectory": [
-                "first missing or wrong inspected context",
-                "first semantic candidate constraint the agent did not test",
-                "whether feedback prompted a useful revised candidate",
-            ],
-            "do_not_use_as": [
-                "coding-agent prompt",
-                "verbatim skill lesson",
-                "direct replacement for trajectory evidence",
-            ],
-        },
     }
 
 

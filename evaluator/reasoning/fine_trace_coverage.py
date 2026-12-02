@@ -26,6 +26,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from evaluator.gt_paths import resolve_gt_dir
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 GT_RESULTS = REPO_ROOT / "gt_results"
 DEFAULT_LINE_TOLERANCE = 5
@@ -51,7 +53,8 @@ def score_fine_trace_coverage(
     line_tolerance: int = DEFAULT_LINE_TOLERANCE,
 ) -> dict[str, Any]:
     """Score subject fine_trace node and edge recall against the curated GT DAG."""
-    gt = json.loads(((gt_dir or (GT_RESULTS / sample_id)) / "ground_truth.json").read_text(encoding="utf-8"))
+    gt_root = gt_dir or resolve_gt_dir(sample_id, gt_root=GT_RESULTS)
+    gt = json.loads((gt_root / "ground_truth.json").read_text(encoding="utf-8"))
     gt_steps = [item for item in (gt.get("fine_trace") or []) if isinstance(item, dict)]
     gt_nodes = {_step_number(item, index): _node_from_gt(item, index) for index, item in enumerate(gt_steps, start=1)}
     gt_edges = _gt_edges(gt_steps)

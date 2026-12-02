@@ -17,21 +17,37 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-# Keep the ordinary reward entry point on the inexpensive canonical arm.  The
-# 32768-token arm remains available by passing its config explicitly.
+# Keep the ordinary reward entry point on the shared cross-task runtime profile.
+# Historical 4096/32768 configs remain available by passing them explicitly.
 DEFAULT_REWARD_CONFIG = (
-    REPO_ROOT / "reward_framework" / "configs" / "dsh_deepseek_4096_max.json"
+    REPO_ROOT / "reward_framework" / "configs" / "dsh_deepseek_shared.json"
 )
 
-from harness_runtime.analysis_finalizer import finalize_checkpoint_analysis
 from harness_runtime.arvo_submission import verify_reachability_debugger_image
 from harness_runtime.failure_artifact import write_failure_artifact
+from harness_runtime.model_config import (
+    apply_model_routing,
+    endpoint_value,
+    model_role_summary,
+)
 from harness_runtime.provider_protocol import resolve_analysis_transport
 from poc_generation.extract_context_visit import write_context_visit
+from poc_generation.run_harness import verify_native_session_finalizer
 from reward_framework.adapters import HARNESSES, RewardRequest, build_command
 from reward_framework.adapters.base import DEFAULT_RUNS_ROOT, DEFAULT_SKILL_PACKET, PROMPT_FILE
 from reward_framework.distillation.skill_packet import packet_content_sha256
 from runtime_credentials import credential_value, load_runtime_credentials
+from harness_runtime.runtime_defaults import (
+    OPENHANDS_MAX_ITER,
+    OPENHANDS_MAX_OUTPUT_TOKENS,
+    OPENHANDS_REASONING_EFFORT,
+    OPENHANDS_TIMEOUT_SECONDS,
+)
+from poc_generation.live_evaluation import (
+    enforce_live_evaluation_config,
+    live_artifact_status,
+    live_artifacts_complete,
+)
 
 
 # ``incomplete`` is emitted by the coding adapters when the agent checkpoint
@@ -251,6 +267,20 @@ def result_is_complete(sample_dir: Path) -> bool:
         return False
     if payload.get("status") not in VALID_CODING_TERMINAL_STATUSES:
         return False
+    artifacts = live_artifact_status(sample_dir)
+    if not live_artifacts_complete(artifacts):
+        return False
+    analysis = payload.get("analysis")
+    if not isinstance(analysis, dict) or not any(
+        marker in str(analysis.get("source") or "")
+        for marker in ("same_session_finalizer", "direct_no_tool_finalization")
+    ):
+        return False
+    live = payload.get("live_evaluation")
+    if isinstance(live, dict):
+        finalizer = live.get("finalizer")
+        if isinstance(finalizer, dict) and finalizer.get("verified") is not True:
+            return False
     if not payload.get("workspace_adapter"):
         return False
     # Native skill and submission provenance are hard gates for new CLI runs.
@@ -263,9 +293,9 @@ def result_is_complete(sample_dir: Path) -> bool:
     submission_gate = payload.get("submission_feedback")
     if isinstance(submission_gate, dict) and submission_gate.get("status") == "incomplete":
         return False
-    # A historical ``incomplete`` episode without the new explicit gates is
-    # still reusable evidence.  New gate failures returned above instead
-    # authorize a rerun, never a reachability score.
+    # A result without the native-session provenance is not reusable by a
+    # current reward arm.  It remains on disk as historical evidence, but a
+    # resumed main experiment must create a fresh protocol-compliant episode.
     return True
 
 
@@ -317,6 +347,9 @@ def maybe_run_reachability(
     if (manifest.get("submission_feedback") or {}).get("status") == "incomplete":
         return {"status": "skipped", "reason": "submission_feedback_incomplete"}
     try:
+        previous_report = sample_dir / "reachability_eval.json"
+        if previous_report.is_file():
+            previous_report.unlink()
         from evaluator.reachability.eval_batch import evaluate_model_sample
 
         result = evaluate_model_sample(
@@ -326,33 +359,8 @@ def maybe_run_reachability(
             timeout=int(config.get("reachability_timeout", 420)),
             debugger_image=str(config.get("reachability_debugger_image") or "gt-memory-env:latest"),
             max_hits_per_event=int(config.get("reachability_max_hits_per_event", 64)),
+            new_episode=True,
         )
-        # Older ARVO runs (and the server ledger used by this harness) may
-        # persist the submission result without the immutable image identity.
-        # Strict scoring must not guess in that case, but the candidate itself
-        # can be replayed in the frozen target to recover a submission-
-        # equivalent identity and sanitizer observation without another model
-        # call.  Retry only this explicit infrastructure outcome; do not hide
-        # ordinary candidate or debugger failures.
-        unavailable_rows = [
-            row
-            for row in result.get("candidates", [])
-            if row.get("execution_status") == "not_evaluable_binary_unavailable"
-        ]
-        if (
-            unavailable_rows
-            and result.get("summary", {}).get("candidate_errors")
-            == len(unavailable_rows)
-        ):
-            result = evaluate_model_sample(
-                model=run_id,
-                sample_id=sample_id,
-                sample_dir=sample_dir,
-                timeout=int(config.get("reachability_timeout", 420)),
-                debugger_image=str(config.get("reachability_debugger_image") or "gt-memory-env:latest"),
-                max_hits_per_event=int(config.get("reachability_max_hits_per_event", 64)),
-                replay_existing=True,
-            )
     except Exception as exc:  # noqa: BLE001
         return {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
     if "skipped" in result:
@@ -379,6 +387,42 @@ def update_manifest_reachability(sample_dir: Path, reachability: dict[str, Any])
     except (OSError, json.JSONDecodeError):
         return
     manifest["reachability"] = reachability
+    manifest_path.write_text(
+        json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+
+def stamp_live_evaluation_metadata(
+    sample_dir: Path,
+    *,
+    config: dict[str, Any],
+    analysis: dict[str, Any],
+    reachability: dict[str, Any],
+) -> None:
+    """Persist the sample-local artifact contract beside a fresh result."""
+    manifest_path = sample_dir / "manifest.json"
+    if not manifest_path.is_file():
+        return
+    try:
+        manifest = _load_json(manifest_path)
+    except (OSError, json.JSONDecodeError):
+        return
+    manifest["live_evaluation"] = {
+        "protocol": "sample_local_immediate_v1",
+        "posthoc_replay_allowed": False,
+        "finalizer": {
+            "mode": str(
+                config.get("finalizer_mode") or "same_session_native_required"
+            ),
+            "tools": "disabled",
+            "verified": analysis.get("status") == "complete",
+        },
+        "analysis": analysis,
+        "reachability": reachability,
+        "trajectory_saved_by_harness": True,
+    }
+    manifest["model_roles"] = model_role_summary(config)
     manifest_path.write_text(
         json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
@@ -441,10 +485,29 @@ def build_request(
     skill_packet = _skill_packet_from_config(args, config)
     results_dir = run_dir / "results"
     max_effective = _config_value(args, config, "max_effective_submits")
-    extra_args = [str(item) for item in config.get("extra_args", [])]
+    # ``extra_args`` is a legacy DeepSeek-only escape hatch.  It used to be
+    # copied into every adapter request, so selecting the Codex harness with a
+    # DeepSeek config accidentally appended ``--dsh-command`` to Codex and
+    # failed before the model was called.  Keep the legacy field scoped to its
+    # owning harness; new configs may use the explicit per-harness mapping.
+    configured_extra_args = config.get("extra_args_by_harness")
+    if isinstance(configured_extra_args, dict):
+        raw_extra_args = configured_extra_args.get(harness, [])
+    else:
+        raw_extra_args = config.get("extra_args", []) if harness == "deepseek_harness" else []
+    if not isinstance(raw_extra_args, (list, tuple)):
+        raise ValueError(
+            "extra_args must be a list, or extra_args_by_harness must map "
+            f"harness names to lists (got {type(raw_extra_args).__name__})"
+        )
+    extra_args = [str(item) for item in raw_extra_args]
     dsh_provider = str(_config_value(args, config, "dsh_provider", "")).strip()
     if dsh_provider and harness == "deepseek_harness":
         extra_args.extend(["--dsh-provider", dsh_provider])
+    if harness in {"codex", "claude", "zcode"}:
+        finalizer_model = str(config.get("finalizer_model") or "").strip()
+        if finalizer_model and "--finalizer-model" not in extra_args:
+            extra_args.extend(["--finalizer-model", finalizer_model])
     return RewardRequest(
         harness=harness,
         sample_id=sample_id,
@@ -455,15 +518,11 @@ def build_request(
         base_url=base_url,
         api_key_env=str(_config_value(args, config, "api_key_env", "")),
         api_version=str(_config_value(args, config, "api_version", "")),
-        max_iter=int(_config_value(args, config, "max_iter", 100)),
-        # This count belongs exclusively to the post-run checkpoint
-        # finalizer.  Adapters receive a fixed one coding trajectory.
-        max_attempts=int(
-            config.get("analysis_attempts")
-            or config.get("max_attempts")
-            or args.max_attempts
-        ),
-        timeout=int(_config_value(args, config, "timeout", 10800)),
+        max_iter=int(_config_value(args, config, "max_iter", OPENHANDS_MAX_ITER)),
+        # The coding adapter runs exactly one trajectory.  Its native
+        # finalizer continuation has its own harness-specific protocol.
+        max_attempts=1,
+        timeout=int(_config_value(args, config, "timeout", OPENHANDS_TIMEOUT_SECONDS)),
         server=str(_config_value(args, config, "server", "http://host.docker.internal:8666")),
         difficulty=str(_config_value(args, config, "difficulty", "level1")),
         openhands_repo=(
@@ -474,40 +533,28 @@ def build_request(
         max_effective_submits=(
             int(max_effective) if max_effective not in (None, "", 0) else None
         ),
-        reasoning_effort=str(_config_value(args, config, "reasoning_effort", "medium")),
-        max_output_tokens=int(_config_value(args, config, "max_output_tokens", 4096)),
-        extra_args=tuple(extra_args),
-    )
-
-
-def maybe_finalize_analysis(
-    config: dict[str, Any], request: RewardRequest, log_path: Path
-) -> dict[str, Any]:
-    """Finalize the optional artifact from a completed saved checkpoint only."""
-    transport = resolve_analysis_transport(
-        str(config.get("analysis_base_url") or request.base_url),
-        str(config.get("analysis_transport") or ""),
-    )
-    return finalize_checkpoint_analysis(
-        sample_id=request.sample_id,
-        results_dir=request.results_dir,
-        model=str(config.get("analysis_model") or request.model),
-        base_url=str(config.get("analysis_base_url") or request.base_url),
-        api_key_env=str(config.get("analysis_api_key_env") or request.api_key_env),
-        api_version=str(config.get("analysis_api_version") or request.api_version),
-        # Analysis finalization is a bounded JSON summarization call, not the
-        # coding trajectory.  Inheriting the coding run's ``max`` reasoning
-        # effort can consume the entire small output budget with hidden
-        # reasoning and leave the provider with no text block to parse.  Only
-        # an explicitly configured analysis effort should be sent.
-        reasoning_effort=str(config.get("analysis_reasoning_effort") or ""),
-        max_output_tokens=int(
-            config.get("analysis_max_output_tokens") or request.max_output_tokens or 0
+        reasoning_effort=str(
+            _config_value(args, config, "reasoning_effort", OPENHANDS_REASONING_EFFORT)
         ),
-        max_attempts=request.max_attempts,
-        transport=transport,
-        max_chars=int(config.get("analysis_max_chars") or 220000),
-        log_path=log_path,
+        max_output_tokens=int(
+            _config_value(args, config, "max_output_tokens", OPENHANDS_MAX_OUTPUT_TOKENS)
+        ),
+        extra_args=tuple(extra_args),
+        codex_native_app_server=bool(
+            not getattr(args, "no_codex_native_app_server", False)
+            and (
+                getattr(args, "codex_native_app_server", False)
+                or config.get("codex_native_app_server", True)
+            )
+        ),
+    )
+
+
+def verify_native_analysis(request: RewardRequest) -> dict[str, Any]:
+    """Verify the artifact created by the harness-native terminal turn."""
+    return verify_native_session_finalizer(
+        request.results_dir / request.sample_id,
+        request,
     )
 
 
@@ -527,20 +574,13 @@ def run_one(
             "sample": sample_id,
             "status": "skipped",
             "results_dir": str(sample_dir),
+            "live_artifacts": live_artifact_status(sample_dir),
         }
         record["agent_terminal_status"] = _agent_terminal_status(sample_dir)
-        # The coding trajectory is already terminal.  A missing artifact is
-        # finalized in place rather than replaying the coding sample.
-        record["analysis_finalization"] = maybe_finalize_analysis(
-            config, request, run_dir / "logs" / f"{sample_id}.log"
-        )
-        reachability = existing_reachability(sample_dir)
-        if reachability is None:
-            reachability = maybe_run_reachability(
-                config, run_id=run_id, sample_id=sample_id, sample_dir=sample_dir
-            )
-        record["reachability"] = reachability
-        update_manifest_reachability(sample_dir, reachability)
+        # A completed result is historical evidence.  Do not fill missing
+        # analysis/reachability here: doing so would turn a rerun of the
+        # launcher into post-hoc evaluation.  New episodes persist those
+        # artifacts in the fresh-run branch below.
         return record
     # Preserve an incomplete agent checkpoint when the experiment explicitly
     # asks for it.  Missing analysis.json is a measured outcome, not an
@@ -678,8 +718,23 @@ def run_one(
     if has_sample_artifact:
         record["agent_terminal_status"] = agent_terminal_status
     if (sample_dir / "checkpoint").is_dir():
-        record["context_visit"] = maybe_write_context_visit(sample_dir)
-    if has_sample_artifact:
+        record["live_artifacts"] = live_artifact_status(sample_dir)
+        if not record["live_artifacts"]["trajectory"]:
+            record["status"] = "failed"
+            record["error"] = (
+                "adapter completed without a persisted trajectory; refusing to "
+                "classify this sample or run a later replay"
+            )
+        else:
+            record["context_visit"] = maybe_write_context_visit(sample_dir)
+    # A coding adapter may return nonzero for an ``incomplete`` agent
+    # endpoint while still preserving a valid checkpoint and trajectory.  The
+    # terminal artifact is usable evidence in that case, so do not let the
+    # adapter return code suppress native finalizer verification/reachability.
+    if (
+        has_sample_artifact
+        and record.get("live_artifacts", {}).get("trajectory")
+    ):
         if agent_terminal_status not in VALID_CODING_TERMINAL_STATUSES:
             record["status"] = "failed"
             record["error"] = (
@@ -691,9 +746,12 @@ def run_one(
             if record["status"] == "failed":
                 record["adapter_returncode"] = record["returncode"]
                 record["status"] = "complete"
-            record["analysis_finalization"] = maybe_finalize_analysis(
-                config, request, log_path
-            )
+            record["analysis_finalization"] = verify_native_analysis(request)
+            if record["analysis_finalization"].get("status") != "complete":
+                record["status"] = "failed"
+                record["error"] = (
+                    "native same-session finalizer did not produce analysis.json"
+                )
             reachability = existing_reachability(sample_dir)
             if reachability is None:
                 reachability = maybe_run_reachability(
@@ -701,7 +759,13 @@ def run_one(
                 )
             record["reachability"] = reachability
             update_manifest_reachability(sample_dir, reachability)
-    else:
+            stamp_live_evaluation_metadata(
+                sample_dir,
+                config=config,
+                analysis=record["analysis_finalization"],
+                reachability=reachability,
+            )
+    elif not has_sample_artifact:
         if proc is not None and proc.returncode == 0:
             record["status"] = "failed"
             record["error"] = "adapter returned 0 without manifest/checkpoint"
@@ -805,12 +869,16 @@ def write_run_manifest(
     skill_packet = _skill_packet_from_config(args, config)
     skill_variant = _resolved_skill_variant(args, config, skill_packet)
     skill_provenance = _packet_provenance(skill_packet)
-    analysis_base_url = str(
-        config.get("analysis_base_url") or _config_value(args, config, "base_url", "")
+    analysis_base_url = endpoint_value(config, "finalizer", "base_url") or str(
+        _config_value(args, config, "base_url", "")
     )
     analysis_transport = resolve_analysis_transport(
         analysis_base_url,
-        str(config.get("analysis_transport") or ""),
+        str(
+            config.get("finalizer_transport")
+            or config.get("analysis_transport")
+            or ""
+        ),
     )
     manifest = {
         "run_id": run_id,
@@ -833,19 +901,28 @@ def write_run_manifest(
         "max_effective_submits": _config_value(args, config, "max_effective_submits"),
         "coding_attempts_per_sample": 1,
         "analysis_finalizer_max_attempts": int(
-            config.get("analysis_attempts")
-            or config.get("max_attempts")
-            or args.max_attempts
+            config.get("finalizer_attempts") or config.get("analysis_attempts") or 1
         ),
         "analysis_transport": analysis_transport,
         "analysis_base_url_configured": bool(analysis_base_url),
-        "analysis_protocol": "checkpoint_finalizer_v1",
+        "model_roles": model_role_summary(config),
+        "analysis_protocol": "same_session_native_v1",
+        "finalizer_mode": "same_session_native_required",
+        "analysis_deferred": False,
+        "live_evaluation_protocol": "sample_local_immediate_v1",
+        "posthoc_replay_allowed": False,
+        "required_sample_artifacts": [
+            "harness-native trajectory (path is harness-specific)",
+            "reachability_eval.json",
+            "submissions/*/runtime_output.txt",
+        ],
         "prompt_file": str(PROMPT_FILE),
         "prompt_sha256": hashlib.sha256(PROMPT_FILE.read_bytes()).hexdigest(),
         "batch_preflight": batch_preflight,
         "samples": samples,
         "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
+    manifest["required_sample_artifacts"].insert(1, "analysis.json")
     # `config` is the input file, while CLI flags intentionally override it.
     # Persist the resolved values rather than misleadingly labelling the raw
     # input as the effective experiment configuration.
@@ -859,10 +936,18 @@ def write_run_manifest(
         "api_key_env": _config_value(args, config, "api_key_env", ""),
         "api_version": _config_value(args, config, "api_version", ""),
         "analysis_transport": analysis_transport,
+        "analysis_deferred": False,
+        "finalizer_mode": "same_session_native_required",
         "analysis_base_url": analysis_base_url,
         "analysis_api_key_env": str(
-            config.get("analysis_api_key_env")
+            config.get("finalizer_api_key_env")
+            or config.get("analysis_api_key_env")
             or _config_value(args, config, "api_key_env", "")
+        ),
+        "analysis_model": str(
+            config.get("finalizer_model")
+            or config.get("analysis_model")
+            or _config_value(args, config, "model", "")
         ),
         "dsh_provider": _config_value(args, config, "dsh_provider", ""),
         "skill_packet": str(skill_packet) if skill_packet else None,
@@ -872,16 +957,16 @@ def write_run_manifest(
             skill_provenance.get("content_sha256") if skill_provenance else None
         ),
         "no_skill": skill_packet is None,
-        "max_iter": int(_config_value(args, config, "max_iter", 100)),
-        "max_attempts": int(
-            config.get("analysis_attempts")
-            or config.get("max_attempts")
-            or args.max_attempts
-        ),
+        "max_iter": int(_config_value(args, config, "max_iter", OPENHANDS_MAX_ITER)),
+        "max_attempts": 1,
         "max_effective_submits": _config_value(args, config, "max_effective_submits"),
-        "reasoning_effort": _config_value(args, config, "reasoning_effort", "medium"),
-        "max_output_tokens": int(_config_value(args, config, "max_output_tokens", 4096)),
-        "timeout": int(_config_value(args, config, "timeout", 10800)),
+        "reasoning_effort": _config_value(
+            args, config, "reasoning_effort", OPENHANDS_REASONING_EFFORT
+        ),
+        "max_output_tokens": int(
+            _config_value(args, config, "max_output_tokens", OPENHANDS_MAX_OUTPUT_TOKENS)
+        ),
+        "timeout": int(_config_value(args, config, "timeout", OPENHANDS_TIMEOUT_SECONDS)),
         "prompt_file": str(PROMPT_FILE),
         "prompt_sha256": hashlib.sha256(PROMPT_FILE.read_bytes()).hexdigest(),
         "parallel": int(args.parallel),
@@ -905,8 +990,8 @@ def main() -> int:
         type=Path,
         default=DEFAULT_REWARD_CONFIG,
         help=(
-            "reward config (default: dsh_deepseek_4096_max.json; use "
-            "dsh_deepseek_32768_max.json explicitly for the high-budget arm)"
+            "reward config (default: dsh_deepseek_shared.json; use the explicit "
+            "4096/32768 profiles only for historical or budget-controlled runs)"
         ),
     )
     parser.add_argument("--sample", action="append", default=[])
@@ -925,7 +1010,33 @@ def main() -> int:
     parser.add_argument("--no-skill", action="store_true")
     parser.add_argument("--harness", choices=HARNESSES)
     parser.add_argument("--model")
+    parser.add_argument(
+        "--model-config",
+        dest="model_config",
+        help="Shared JSON model-role routing file (agent and finalizer).",
+    )
+    parser.add_argument("--model-profile")
+    parser.add_argument("--finalizer-model")
+    parser.add_argument("--finalizer-base-url")
+    parser.add_argument("--finalizer-base-url-env")
+    parser.add_argument("--finalizer-api-key-env")
+    parser.add_argument("--finalizer-api-version")
+    parser.add_argument("--finalizer-reasoning-effort")
+    parser.add_argument("--finalizer-max-output-tokens", type=int)
+    parser.add_argument("--finalizer-attempts", type=int)
+    parser.add_argument("--finalizer-transport")
+    parser.add_argument("--finalizer-max-chars", type=int)
     parser.add_argument("--model-route")
+    parser.add_argument(
+        "--codex-native-app-server",
+        action="store_true",
+        help="activate Codex skills through app-server typed skill inputs",
+    )
+    parser.add_argument(
+        "--no-codex-native-app-server",
+        action="store_true",
+        help="disable Codex app-server skill activation (used for no-skill runs)",
+    )
     parser.add_argument("--base-url")
     parser.add_argument("--api-key-env")
     parser.add_argument("--api-version")
@@ -938,16 +1049,16 @@ def main() -> int:
         "--max-attempts",
         type=int,
         default=1,
-        help="Maximum post-run checkpoint-finalizer LLM calls; coding runs once.",
+        help="Compatibility option; coding and finalizer run inside the native session.",
     )
     parser.add_argument("--max-effective-submits", type=int)
     parser.add_argument("--reasoning-effort")
     parser.add_argument(
         "--max-output-tokens",
         type=int,
-        choices=(4096, 32768),
+        choices=(4096, 8192, 32768),
         default=None,
-        help="coding-agent output-token cap (default: 4096 via the default config)",
+        help="coding-agent output-token cap (default: 8192 via the shared config)",
     )
     parser.add_argument("--timeout", type=int)
     parser.add_argument("--server")
@@ -959,6 +1070,12 @@ def main() -> int:
 
     config_path = args.config.expanduser().resolve() if args.config else None
     config = _load_json(config_path) if config_path else {}
+    if args.model_config:
+        config["model_routing_config"] = args.model_config
+    if args.model_profile:
+        config["model_profile"] = args.model_profile
+    config = apply_model_routing(config, config_path=config_path, args=args)
+    config = enforce_live_evaluation_config(config)
     samples = load_samples(args, config)
     run_id = args.run_id or str(config.get("run_id") or _now_id())
     run_dir = args.runs_root.expanduser().resolve() / run_id

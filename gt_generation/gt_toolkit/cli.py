@@ -10,12 +10,16 @@ Subcommands:
   audit-package  Validate a completed GT result directory and all evidence references.
   bind-evidence  Commit the final GT and evidence files by content hash.
   macro-aliases  Add per-sample constant macro aliases to field_bindings.json.
-  context       Collect PoC execution context as context_gt.json.
+  consolidate-bindings  Embed reviewed runtime bindings in invariant operands.
   compact-result Remove generation-only files from a validated result directory.
   hydrate-runtime Restore compact non-ARVO runtime material before local testing.
   build-runtime Hydrate and rebuild non-ARVO runtime artifacts from recipe.
   write-runtime-build Write a durable non-ARVO runtime build recipe.
   portability   Freeze and clean-replay the Stage 01 runtime contract.
+  environment   Validate the per-sample language/backend environment contract.
+  probing       Execute the lightweight checkpoint/fine-trace probe plan.
+  probe-manifest Derive the canonical location/semantic ladder manifest.
+  manual-review  Read-only review of one manually authored GT package.
   package-runtime Create a portable non-ARVO runtime workspace archive.
   arvo-workspace Reuse one ARVO container across vulnerable/fixed validation.
   repo-workspace Run repo-track instrumentation gates through build.sh.
@@ -39,8 +43,8 @@ def main(argv: list[str] | None = None) -> int:
     commands = [
         "prepare", "validate", "state", "reachability", "assertions",
         "assertion-preflight", "audit-package", "bind-evidence",
-        "macro-aliases", "context", "compact-result", "hydrate-runtime",
-        "build-runtime", "write-runtime-build", "portability", "package-runtime",
+        "macro-aliases", "consolidate-bindings", "compact-result", "hydrate-runtime",
+        "build-runtime", "write-runtime-build", "portability", "environment", "probing", "probe-manifest", "manual-review", "package-runtime",
         "arvo-workspace", "repo-workspace", "gdb-watch", "schema-path",
     ]
     parser = argparse.ArgumentParser(prog="gt-toolkit", description=__doc__)
@@ -86,9 +90,9 @@ def main(argv: list[str] | None = None) -> int:
     if ns.command == "macro-aliases":
         from . import macro_aliases
         return macro_aliases.main(rest)
-    if ns.command == "context":
-        from . import context_trace
-        return context_trace.main(rest)
+    if ns.command == "consolidate-bindings":
+        from . import consolidate_bindings
+        return consolidate_bindings.main(rest)
     if ns.command == "compact-result":
         from . import compact_result
         return compact_result.main(rest)
@@ -104,6 +108,18 @@ def main(argv: list[str] | None = None) -> int:
     if ns.command == "portability":
         from . import portability
         return portability.main(rest)
+    if ns.command == "environment":
+        from . import environment
+        return environment.main(rest)
+    if ns.command == "probing":
+        from . import probing
+        return probing.main(rest)
+    if ns.command == "probe-manifest":
+        from . import probe_manifest
+        return probe_manifest.main(rest)
+    if ns.command == "manual-review":
+        from . import manual_review
+        return manual_review.main(rest)
     if ns.command == "package-runtime":
         from . import prepare
         return prepare.package_runtime_main(rest)

@@ -120,18 +120,26 @@ class ContextBreakpoint(gdb.Breakpoint):
         for checkpoint in self.checkpoints:
             if len(events) >= MAX_EVENTS:
                 break
+            anchor = {
+                "kind": checkpoint.get("kind"),
+                "event_point": checkpoint.get("event_point"),
+                "assertion_role": checkpoint.get("assertion_role"),
+                "expected_file": checkpoint.get("file"),
+                "expected_function": checkpoint.get("function"),
+                "expected_line": checkpoint.get("line"),
+                "expected_code": checkpoint.get("code"),
+            }
+            # Preserve the identity of the logical evidence item.  Fine-trace
+            # points and invariant endpoints can share a source location, so
+            # location matching alone is insufficient when reconstructing the
+            # runtime event graph.
+            for key in ("fine_trace_step", "invariant_id", "role", "edge_type"):
+                if key in checkpoint:
+                    anchor[key] = checkpoint.get(key)
             events.append({
                 "sequence": len(events),
                 "timestamp": time.time(),
-                "anchor": {
-                    "kind": checkpoint.get("kind"),
-                    "event_point": checkpoint.get("event_point"),
-                    "assertion_role": checkpoint.get("assertion_role"),
-                    "expected_file": checkpoint.get("file"),
-                    "expected_function": checkpoint.get("function"),
-                    "expected_line": checkpoint.get("line"),
-                    "expected_code": checkpoint.get("code"),
-                },
+                "anchor": anchor,
                 "hit": hit,
                 "breakpoint_spec": self.spec_value,
                 "hit_count": self.observed_hit_count,

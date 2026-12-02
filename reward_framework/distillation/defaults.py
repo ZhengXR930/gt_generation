@@ -5,9 +5,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 VALID_GT = REPO_ROOT / "gt_results" / "valid_gt.json"
-# The active packet is the two-runtime-skill scaffold.  The historical
-# five-stage packet remains available by explicit path, but is never selected
-# by an omitted packet argument.
+# The active packet is the only supported two-runtime-skill scaffold.
 INITIAL_PACKET = REPO_ROOT / "reward_framework" / "skill_packets" / "dsh_deepseek_initial_two_layer_staged_100_100"
 DEFAULT_RUN_ROOT = REPO_ROOT / "reward_framework" / "distillation_runs"
 # Canonical current split. It is updated in place from the latest unique
@@ -15,9 +13,9 @@ DEFAULT_RUN_ROOT = REPO_ROOT / "reward_framework" / "distillation_runs"
 # controls.
 DEFAULT_DSH_BASELINE_DIR = REPO_ROOT / "reward_framework" / "baselines" / "dsh_deepseek_failure_balanced100"
 # Initial controls are resolved from each distillation batch's
-# ``evaluation_initial_two_layer.json`` when present.  There is deliberately no
-# legacy 100/100 results-directory fallback: silently comparing the current
-# packet with the old complete-flow packet invalidates the paired experiment.
+# ``evaluation_initial_two_layer.json`` when present.  No alternate results
+# directory is accepted: comparing the current packet with an old complete-flow
+# packet would invalidate the paired experiment.
 DEFAULT_INITIAL_TRAIN_RESULTS_DIR = None
 DEFAULT_INITIAL_TEST_RESULTS_DIR = None
 DEFAULT_NO_SKILL_RESULTS_DIR = (
