@@ -97,12 +97,13 @@ single supported entry point:
 python poc_generation/evaluate_model_metrics.py
 ```
 
-Do not sum `reachability_eval.json` fields by hand. The aggregator reads the
-authoritative `gt_results/valid_gt.json` denominator and the ten explicit model
-namespaces (including `claude-opus-4.6` and `glm-5.3`), then resolves each sample
-only from its current candidate rows in `reachability_eval.json`. Missing or
-erroneous candidate rows remain unresolved; the aggregator never reconstructs a
-candidate from `manifest.reachability.summary` or another snapshot. Retry,
+Do not sum reachability fields by hand. The aggregator reads the authoritative
+`gt_results/valid_gt.json` denominator and the explicit model namespaces, then
+resolves each sample from the current candidate rows in `reachability.json`.
+Historical `reachability_eval.json` files are read-only compatibility inputs;
+they are not produced or updated by new runs. Missing or erroneous candidate
+rows remain unresolved; the aggregator never reconstructs a candidate from
+`manifest.reachability.summary` or another snapshot. Retry,
 backup, and timestamp-suffixed directories are not alternate namespaces. A
 timestamp in the JSON is audit metadata only, not part of result identity.
 GT trigger is decided by the evaluator-owned trusted GT oracle/differential
