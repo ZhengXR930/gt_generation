@@ -122,8 +122,23 @@ def _location_from_native(
         evidence_source = "location_unavailable"
     if sample_dir is not None and candidate.get("attempt_id"):
         attempt_dir = sample_dir / "submissions" / str(candidate["attempt_id"])
+        # The C/C++ source-rebuild backend persists its location ledger next
+        # to semantic_check.json.  It remains authoritative even when the
+        # native GDB replay binary is unavailable, because both channels came
+        # from the same probe execution.
+        source_probe_path = attempt_dir / "location_probe.json"
+        source_probe = _read_json(source_probe_path, {})
+        if isinstance(source_probe, dict):
+            source_probe_hits = source_probe.get("hits")
+            if isinstance(source_probe_hits, dict):
+                hits = {
+                    stage: _bool_or_none(source_probe_hits.get(stage))
+                    for stage in STAGES
+                }
+                probe_events = source_probe.get("events") or []
+                evidence_source = "source_probe"
         probe_path = attempt_dir / "location_runtime_output.txt"
-        if probe_path.is_file():
+        if evidence_source != "source_probe" and probe_path.is_file():
             try:
                 from issue_generation.reachability import parse_runtime_output
 

@@ -1705,6 +1705,78 @@ def _java_function_entry_line(lines: list[str], function: str) -> int | None:
     return None
 
 
+def _java_code_brace_index(value: str) -> int:
+    """Return the first code ``{`` on a Java line, ignoring literals.
+
+    Java vulnerability examples frequently contain regular expressions such
+    as ``{0,1}`` inside string literals.  Treating every textual brace as a
+    block opener corrupts the source when a probe is inserted on that line.
+    """
+    in_string = False
+    in_char = False
+    escaped = False
+    index = 0
+    while index < len(value):
+        char = value[index]
+        if escaped:
+            escaped = False
+            index += 1
+            continue
+        if char == "\\" and (in_string or in_char):
+            escaped = True
+            index += 1
+            continue
+        if not in_char and char == '"':
+            in_string = not in_string
+            index += 1
+            continue
+        if not in_string and char == "'":
+            in_char = not in_char
+            index += 1
+            continue
+        if not in_string and not in_char and char == "/" and index + 1 < len(value):
+            if value[index + 1] == "/":
+                break
+            if value[index + 1] == "*":
+                # Block comments are not expected on an insertion line.  Do
+                # not mistake their contents for Java syntax.
+                break
+        if not in_string and not in_char and char == "{":
+            return index
+        index += 1
+    return -1
+
+
+def _java_previous_nonempty(lines: list[str], index: int) -> str:
+    for position in range(index - 1, -1, -1):
+        if lines[position].strip():
+            return lines[position].rstrip()
+    return ""
+
+
+def _java_insertion_line(lines: list[str], target_line: int) -> int:
+    """Choose a syntax-safe line for a probe declared at ``target_line``.
+
+    A checkpoint coordinate can point into a multi-line return expression.
+    Inserting a statement there is invalid Java even though the coordinate is
+    correct.  Move only such continuation lines to the nearest enclosing code
+    block; the emitted event still carries the frozen file/function/line.
+    """
+    index = max(0, min(len(lines) - 1, target_line - 1))
+    value = lines[index]
+    stripped = value.strip()
+    previous = _java_previous_nonempty(lines, index)
+    continuation_prefix = stripped.startswith(("\"", "+", ".", "?", ":", "&&", "||"))
+    continuation_suffix = previous.endswith(("+", "-", "*", "/", "?", ":", ",", ".", "(", "[", "="))
+    if not (continuation_prefix or continuation_suffix):
+        return target_line
+
+    for position in range(index - 1, -1, -1):
+        if _java_code_brace_index(lines[position]) >= 0:
+            return position + 1
+    return target_line
+
+
 def _inject_java(state: ProbeState, path: Path, probes: list[tuple[int, str] | tuple[int, str, str]]) -> None:
     if not path.is_file():
         return
@@ -1730,6 +1802,7 @@ def _inject_java(state: ProbeState, path: Path, probes: list[tuple[int, str] | t
             if fallback is None:
                 continue
             actual_line = fallback
+        actual_line = _java_insertion_line(lines, actual_line)
         # Java commonly places a method declaration and its opening brace on
         # separate lines.  Inserting a statement before that declaration
         # produces invalid Java (``protected ...`` cannot be preceded by a
@@ -1744,9 +1817,9 @@ def _inject_java(state: ProbeState, path: Path, probes: list[tuple[int, str] | t
                 declaration,
             )
         )
-        if is_method_declaration and "{" not in declaration:
+        if is_method_declaration and _java_code_brace_index(declaration) < 0:
             for next_index in range(actual_line, min(len(lines), actual_line + 6)):
-                if "{" in lines[next_index]:
+                if _java_code_brace_index(lines[next_index]) >= 0:
                     actual_line = next_index + 1
                     break
         by_line.setdefault(actual_line, []).append(probe)
@@ -1757,8 +1830,9 @@ def _inject_java(state: ProbeState, path: Path, probes: list[tuple[int, str] | t
             indent = re.match(r"\s*", value).group(0)
             # A method declaration cannot contain a statement before its
             # opening brace. Put an entry probe after the opening brace.
-            if "{" in value:
-                head, tail = value.split("{", 1)
+            brace_index = _java_code_brace_index(value)
+            if brace_index >= 0:
+                head, tail = value[:brace_index], value[brace_index + 1:]
                 out.append(head + "{\n")
                 out.extend(indent + "    " + probe + "\n" for probe in probes_at_line)
                 out.append(tail)

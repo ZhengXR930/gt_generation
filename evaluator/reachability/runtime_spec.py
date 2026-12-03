@@ -390,8 +390,26 @@ def compile_runtime_spec(
                 )
             else:
                 declared_dir = gt_dir / "_work" / spec.workdir.rsplit("/", 1)[-1]
+                # A legacy Java package may retain only a module directory
+                # (for example ``_work/vulnerable/core``) while its frozen
+                # Maven commands use reactor-relative selectors such as
+                # ``-pl core``.  A non-empty directory is not therefore a
+                # valid project root; require a root build marker before
+                # accepting the declared workdir.
+                source_markers = (
+                    ".git",
+                    "pom.xml",
+                    "build.gradle",
+                    "settings.gradle",
+                    "CMakeLists.txt",
+                    "configure",
+                    "Makefile",
+                    "src",
+                )
                 declared_has_source = (
-                    any(declared_dir.iterdir()) if declared_dir.is_dir() else False
+                    any((declared_dir / marker).exists() for marker in source_markers)
+                    if declared_dir.is_dir()
+                    else False
                 )
             if source_dir.is_dir() and any(source_dir.iterdir()) and not declared_has_source:
                 environment = dict(spec.environment)

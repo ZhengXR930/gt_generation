@@ -31,7 +31,7 @@ from evaluator.reachability.runtime_spec import (
     runtime_spec_inner_command,
 )
 from harness_runtime.checkpoint_semantics import evaluate_checkpoint_semantics
-from harness_runtime.issue_location import prepare_probe
+from harness_runtime.issue_location import STAGE_ORDER, prepare_probe
 
 
 _C_LANGUAGES = {"c", "c++", "cpp", "c_cpp", "c/c++"}
@@ -262,14 +262,48 @@ def run_source_probe_candidates(
 def evaluate_source_probe_results(
     *, gt_dir: Path, sample_dir: Path, probe_results: dict[str, dict[str, Any]], task_kind: str = "vulnerability",
 ) -> dict[str, dict[str, Any]]:
-    """Convert probe traces into frozen semantic-check artifacts."""
+    """Convert probe traces into frozen location and semantic artifacts."""
     evaluated: dict[str, dict[str, Any]] = {}
     for attempt_id, item in probe_results.items():
         trace = str(item.get("trace") or "")
+        location_hits: dict[str, bool | None] = {
+            stage: False for stage in STAGE_ORDER
+        }
+        location_events: list[dict[str, str]] = []
+        if item.get("status") == "probe_ran":
+            for line in trace.splitlines():
+                if not line.startswith("PROBE_EVT "):
+                    continue
+                fields: dict[str, str] = {}
+                for token in line.split()[1:]:
+                    if "=" not in token:
+                        continue
+                    key, value = token.split("=", 1)
+                    fields[key] = value.strip("\"'")
+                role = str(fields.get("role") or "").lower().replace("-", "_")
+                if role in {"root", "rootcause", "root_cause"}:
+                    role = "root_cause"
+                if role in {"logic", "logicentry", "logic_entry"}:
+                    role = "logic_entry"
+                if role in location_hits:
+                    location_hits[role] = True
+                location_events.append(fields)
+        elif item.get("status") in {"failed", "unavailable"}:
+            location_hits = {stage: None for stage in STAGE_ORDER}
+        location = {
+            "status": item.get("status", "unavailable"),
+            "reason": item.get("reason"),
+            "hits": location_hits,
+            "stages": list(STAGE_ORDER),
+            "events": location_events,
+        }
+        _write(sample_dir / "submissions" / attempt_id / "location_probe.json", location)
         if item.get("status") != "probe_ran":
             semantic = {"status": item.get("status", "unavailable"), "reason": item.get("reason", "source_probe_failed"), "checkpoint_semantic": {}, "transition_semantic": {}, "transition_status": {}, "assertions": []}
         else:
             semantic = evaluate_checkpoint_semantics(gt_dir=gt_dir, runtime_output=trace, case_name="original", task_kind=task_kind)
+        semantic["location_hits"] = location_hits
+        semantic["location_events"] = location_events
         path = sample_dir / "submissions" / attempt_id / "semantic_check.json"
         _write(path, semantic)
         evaluated[attempt_id] = semantic

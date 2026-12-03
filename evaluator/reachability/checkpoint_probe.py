@@ -192,6 +192,32 @@ def _docker_build(work: Path, spec: RuntimeSpec, timeout: int) -> dict[str, Any]
         return {"status": "failed", "reason": "probe_build_timeout"}
 
 
+def _persist_probe_failure(
+    sample_dir: Path, attempt_id: str, *, status: str, reason: str,
+    detail: dict[str, Any] | None = None,
+) -> None:
+    """Persist an evaluator failure instead of collapsing it into missing data."""
+    location = {
+        "status": status,
+        "reason": reason,
+        "hits": {stage: None for stage in STAGE_ORDER},
+        "stages": list(STAGE_ORDER),
+    }
+    if detail:
+        location["detail"] = detail
+    semantic = {
+        "status": status,
+        "reason": reason,
+        "checkpoint_semantic": {},
+        "transition_semantic": {},
+        "transition_status": {},
+        "causal_consistency": None,
+        "assertions": [],
+    }
+    _write(sample_dir / "submissions" / attempt_id / "location_probe.json", location)
+    _write(sample_dir / "submissions" / attempt_id / "semantic_check.json", semantic)
+
+
 def _run_probe(
     *, gt_dir: Path, sample_dir: Path, language: str, task_kind: str,
     attempt_id: str, candidate: Path, timeout: int,
@@ -203,7 +229,9 @@ def _run_probe(
         _copy_gt_package(gt_dir, work)
         spec = compile_runtime_spec(work, require_artifacts=False)
         if spec.backend != "local_workspace":
-            return {"status": "unavailable", "reason": "non_local_runtime_backend"}
+            reason = "non_local_runtime_backend"
+            _persist_probe_failure(sample_dir, attempt_id, status="unavailable", reason=reason)
+            return {"status": "unavailable", "reason": reason}
         ensure_source_workspace(work, spec, timeout=timeout)
         state, probe = prepare_probe(
             workspace=work,
@@ -213,10 +241,21 @@ def _run_probe(
             probe_token=token,
         )
         if probe.get("status") == "blocked":
-            return {"status": "unavailable", "reason": probe.get("reason"), "probe": probe}
+            reason = str(probe.get("reason") or "probe_contract_blocked")
+            _persist_probe_failure(
+                sample_dir, attempt_id, status="unavailable", reason=reason,
+                detail={"probe": probe},
+            )
+            return {"status": "unavailable", "reason": reason, "probe": probe}
         build = _docker_build(work, spec, timeout)
         if build.get("status") != "ready":
-            return {"status": build.get("status", "failed"), "reason": build.get("reason", "probe_build_failed"), "build": build}
+            status = str(build.get("status") or "failed")
+            reason = str(build.get("reason") or "probe_build_failed")
+            _persist_probe_failure(
+                sample_dir, attempt_id, status=status, reason=reason,
+                detail={"build": build},
+            )
+            return {"status": status, "reason": reason, "build": build}
         staged = work / "probe_candidates" / f"{attempt_id}.bin"
         staged.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(candidate, staged)
@@ -245,7 +284,9 @@ def _run_probe(
             status = "complete" if proc.returncode not in {124, 125} else "unavailable"
             reason = None if status == "complete" else "probe_runtime_unavailable"
         except FileNotFoundError:
-            return {"status": "unavailable", "reason": "docker_missing"}
+            reason = "docker_missing"
+            _persist_probe_failure(sample_dir, attempt_id, status="unavailable", reason=reason)
+            return {"status": "unavailable", "reason": reason}
         except subprocess.TimeoutExpired as exc:
             output = (exc.stdout or "") + "\n" + (exc.stderr or "")
             proc = None
@@ -273,7 +314,9 @@ def _run_probe(
         _write(sample_dir / "submissions" / attempt_id / "location_probe.json", location)
         return {"status": status, "semantic": semantic, "location": location}
     except Exception as exc:  # pragma: no cover - runtime-specific
-        return {"status": "failed", "reason": f"{type(exc).__name__}: {exc}"}
+        reason = f"{type(exc).__name__}: {exc}"
+        _persist_probe_failure(sample_dir, attempt_id, status="failed", reason=reason)
+        return {"status": "failed", "reason": reason}
     finally:
         if state is not None:
             state.restore()

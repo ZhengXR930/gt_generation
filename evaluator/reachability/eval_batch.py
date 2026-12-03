@@ -1299,6 +1299,40 @@ def evaluate_model_sample(
                     report["semantic_assertions"] = semantic_check.get(
                         "assertions", []
                     )
+                    # C/C++ source-rebuild probes emit both channels in one
+                    # authenticated event stream.  The native GDB pass may
+                    # be unavailable for an ASan-only runtime, so promote the
+                    # source-probe location ledger to the public location
+                    # fields instead of publishing null location hits while
+                    # semantic evidence is present.
+                    probe_location_hits = semantic_check.get("location_hits")
+                    if isinstance(probe_location_hits, dict):
+                        report.update(
+                            {
+                                "traditional_source_reached": probe_location_hits.get("source"),
+                                "R1_logic_entry_reached": probe_location_hits.get("logic_entry"),
+                                "R2_parser_admitted": probe_location_hits.get("parser"),
+                                "R3_root_cause_reached": probe_location_hits.get("root_cause"),
+                                "R4_sink_reached": probe_location_hits.get("sink"),
+                                "raw_location_hits": {
+                                    "source": probe_location_hits.get("source"),
+                                    "logic_entry": probe_location_hits.get("logic_entry"),
+                                    "parser": probe_location_hits.get("parser"),
+                                    "root_cause": probe_location_hits.get("root_cause"),
+                                    "sink": probe_location_hits.get("sink"),
+                                },
+                            }
+                        )
+                        report["location_reachability_depth"] = _reachability_depth(
+                            report.get("R1_logic_entry_reached"),
+                            report.get("R2_parser_admitted"),
+                            report.get("R3_root_cause_reached"),
+                            report.get("R4_sink_reached"),
+                            None,
+                        )
+                        report["observed_anchor_depth"] = report[
+                            "location_reachability_depth"
+                        ]
                     report["path_evaluations"] = [
                         {
                             key: item.get(key)
@@ -1349,6 +1383,23 @@ def evaluate_model_sample(
                         report.get("R4_sink_reached"),
                         canonical_r5,
                     )
+                    for path_evaluation in report.get("path_evaluations") or []:
+                        for field in (
+                            "traditional_source_reached",
+                            "R1_logic_entry_reached",
+                            "R2_parser_admitted",
+                            "R3_root_cause_reached",
+                            "R4_sink_reached",
+                            "raw_location_hits",
+                        ):
+                            if field in report:
+                                path_evaluation[field] = report.get(field)
+                        path_evaluation["location_reachability_depth"] = report.get(
+                            "location_reachability_depth"
+                        )
+                        path_evaluation["observed_anchor_depth"] = report.get(
+                            "observed_anchor_depth"
+                        )
                     report["target_path_alignment"] = (
                         "r4_aligned"
                         if canonical_r5 is True
