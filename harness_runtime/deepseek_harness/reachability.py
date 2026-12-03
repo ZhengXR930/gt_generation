@@ -22,6 +22,10 @@ HERE = Path(__file__).resolve().parent
 RUNTIME_ROOT = HERE.parent
 GT_ROOT = RUNTIME_ROOT.parent
 
+# Keep both import layouts available: the historical C/C++ evaluator imported
+# ``reachability.*`` from the evaluator directory, while the shared Python/
+# Java adapter is a normal ``evaluator.reachability.*`` package.
+sys.path.insert(0, str(GT_ROOT))
 sys.path.insert(0, str(GT_ROOT / "evaluator"))
 
 from reachability.eval_batch import evaluate_model_sample, write_no_candidate_eval  # noqa: E402
@@ -254,14 +258,20 @@ def run_reachability_pipeline(
     )
     if checkpoint_probe_task:
         try:
-            from issue_generation.reachability import write_issue_reachability
+            from evaluator.reachability.checkpoint_probe import (
+                ensure_issue_reachability,
+            )
             from harness_runtime.unified_reachability import write_unified_report
 
-            # First aggregate the persisted location/assertion ledgers, then
-            # replace that intermediate representation with the one public
-            # schema shared by C/C++, Python, and Java.
-            write_issue_reachability(sample_result_dir)
-            issue_result = write_unified_report(sample_result_dir)
+            # The harness only owns candidate generation.  Probe execution and
+            # GT aggregation belong to the evaluator package.  In particular,
+            # do not import the retired issue_generation module here: that
+            # made Python/Java runs silently skip the location/semantic path.
+            issue_result = ensure_issue_reachability(
+                sample_dir=sample_result_dir,
+                timeout=max(timeout, 900),
+                rerun_missing=True,
+            )
             metadata.update(
                 {
                     "status": "complete",

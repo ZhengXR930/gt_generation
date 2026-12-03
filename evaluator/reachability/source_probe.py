@@ -62,7 +62,16 @@ def _copy_gt_package(gt_dir: Path, destination: Path) -> None:
         "vulnerable_assertion_trace.txt", "fixed_assertion_trace.txt",
     }
     for item in gt_dir.iterdir():
-        if item.name in skip_dirs or item.name in skip_files:
+        # Per-run vulnerable/fixed workspaces are disposable and are often
+        # root-owned because they were created inside Docker.  Copying them
+        # into a new probe workspace is both unnecessary (the frozen runtime
+        # spec is the source of truth) and a common reason for Python/Java
+        # probe preparation to fail before the candidate is evaluated.
+        if (
+            item.name in skip_dirs
+            or item.name in skip_files
+            or item.name.startswith(("runtime-", "target-"))
+        ):
             continue
         target = destination / item.name
         if item.is_dir():

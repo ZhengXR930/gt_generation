@@ -54,6 +54,24 @@ def _deepest(hits: dict[str, Any]) -> str | None:
     return STAGES[rank - 1] if rank else None
 
 
+def _tri_state_any(values: list[Any]) -> bool | None:
+    """Aggregate observations without turning missing evidence into a miss.
+
+    The evaluator has three states for an observation: true, false, and
+    unavailable.  ``any([None, False])`` is not a valid replacement for that
+    contract: it says that the checkpoint was checked and missed, although no
+    candidate actually produced a checked observation.  Keep the unknown
+    state visible at the sample summary boundary.
+    """
+    if not values:
+        return None
+    if any(value is True for value in values):
+        return True
+    if any(value is None for value in values):
+        return None
+    return False
+
+
 def _read_json(path: Path, default: Any = None) -> Any:
     try:
         return json.loads(path.read_text(encoding="utf-8"))
@@ -85,6 +103,23 @@ def _location_from_native(
     }
     evidence_source = "native_gdb_location"
     probe_events: list[dict[str, Any]] = []
+    execution_status = str(candidate.get("execution_status") or "")
+    binary_identity = candidate.get("binary_identity")
+    binary_status = (
+        str(binary_identity.get("status") or "")
+        if isinstance(binary_identity, dict)
+        else ""
+    )
+    # A row produced by an unavailable/mismatched target is not a negative
+    # location observation.  Some historical rows carried default ``false``
+    # flags even though GDB never ran; preserve that distinction here.
+    if (
+        execution_status.startswith("not_evaluable_")
+        or execution_status in {"infrastructure_failed", "runtime_spec_unavailable"}
+        or binary_status in {"unavailable", "mismatch"}
+    ):
+        hits = {stage: None for stage in STAGES}
+        evidence_source = "location_unavailable"
     if sample_dir is not None and candidate.get("attempt_id"):
         attempt_dir = sample_dir / "submissions" / str(candidate["attempt_id"])
         probe_path = attempt_dir / "location_runtime_output.txt"
@@ -175,8 +210,18 @@ def _semantic_from_row(
     hits = {stage: _bool_or_none(values.get(stage)) for stage in STAGES}
     if status is None:
         status = candidate.get("semantic_status")
+    status = str(status or "not_exercised")
+    # ``semantic_check.json`` historically serialized a non-exercised
+    # checkpoint as a map of false values.  Those values are not observations
+    # and must not be used as negative semantic evidence.  Normalize them at
+    # the single public boundary so every producer gets the same behavior.
+    if status in {"not_exercised", "unavailable", "failed"}:
+        hits = {stage: None for stage in STAGES}
+        if not assertions:
+            assertions = []
+        causal_consistency = None
     return {
-        "status": status or "not_exercised",
+        "status": status,
         "reason": reason or candidate.get("semantic_reason"),
         "hits": hits,
         "depth": _depth(hits),
@@ -407,21 +452,32 @@ def _checkpoint_consistency(candidate: dict[str, Any]) -> dict[str, Any]:
     instrumentation and makes an oracle/ladder mismatch explicit instead of
     silently presenting a target trigger as a fully witnessed causal path.
     """
-    triggered = candidate.get("trigger", {}).get("triggered") is True
+    trigger_value = candidate.get("trigger", {}).get("triggered")
+    triggered = trigger_value is True
+    if trigger_value is not True:
+        return {
+            "required": {},
+            "matched": None,
+            "status": "not_triggered" if trigger_value is False else "unavailable",
+        }
     required = {
-        "location_root_cause": candidate.get("location", {}).get("hits", {}).get("root_cause") is True,
-        "location_sink": candidate.get("location", {}).get("hits", {}).get("sink") is True,
-        "semantic_root_cause": candidate.get("semantic", {}).get("hits", {}).get("root_cause") is True,
-        "semantic_sink": candidate.get("semantic", {}).get("hits", {}).get("sink") is True,
+        "location_root_cause": candidate.get("location", {}).get("hits", {}).get("root_cause"),
+        "location_sink": candidate.get("location", {}).get("hits", {}).get("sink"),
+        "semantic_root_cause": candidate.get("semantic", {}).get("hits", {}).get("root_cause"),
+        "semantic_sink": candidate.get("semantic", {}).get("hits", {}).get("sink"),
     }
-    matched = all(required.values()) if triggered else None
+    matched = (
+        None
+        if any(value is None for value in required.values())
+        else all(value is True for value in required.values())
+    )
     return {
         "required": required,
         "matched": matched,
         "status": (
             "matched" if matched is True
             else "oracle_checkpoint_mismatch" if matched is False
-            else "not_triggered"
+            else "unavailable"
         ),
     }
 
@@ -490,6 +546,7 @@ def _candidate_checkpoint(
             if isinstance(candidate.get("target_vulnerability_triggered"), bool)
             else None
         ),
+        "submission_sanitizer_match": candidate.get("submission_sanitizer_match") or {},
         "fixed_sanitizer_match": candidate.get("fixed_sanitizer_match") or {},
         "submission_oracle_source": candidate.get("submission_oracle_source"),
         "issue_oracle": candidate.get("issue_oracle") or {},
@@ -509,11 +566,15 @@ def _summary(candidates: list[dict[str, Any]]) -> dict[str, Any]:
         }
     )
     location_hits = {
-        stage: any(item["location"]["hits"].get(stage) is True for item in candidates)
+        stage: _tri_state_any(
+            [item["location"]["hits"].get(stage) for item in candidates]
+        )
         for stage in STAGES
     }
     semantic_hits = {
-        stage: any(item["semantic"]["hits"].get(stage) is True for item in candidates)
+        stage: _tri_state_any(
+            [item["semantic"]["hits"].get(stage) for item in candidates]
+        )
         for stage in STAGES
     }
     consistency_mismatches = [
@@ -563,6 +624,11 @@ def _summary(candidates: list[dict[str, Any]]) -> dict[str, Any]:
         "trigger_checkpoint_mismatch_attempts": consistency_mismatches,
         "trigger_checkpoint_consistent_count": len(consistency_matches),
         "trigger_checkpoint_mismatch_count": len(consistency_mismatches),
+        "trigger_checkpoint_unavailable_attempts": [
+            item.get("attempt_id")
+            for item in candidates
+            if item.get("checkpoint_consistency", {}).get("status") == "unavailable"
+        ],
         "causal_consistency": {
             "true": sum(value is True for value in causal_values),
             "false": sum(value is False for value in causal_values),
@@ -635,11 +701,23 @@ def unified_from_reports(
     # metadata from the canonical GT package so a functional regression is not
     # reinterpreted as a generic runtime trigger during aggregation.
     if not task_kind or not language:
-        for name in ("sample_info.json", "ground_truth.json"):
-            candidate = _read_json(
-                Path(__file__).resolve().parents[1] / "gt_results" / sample_dir.name / name,
-                {},
+        # C/C++ GT is canonically stored under ``c_<sample_id>`` while live
+        # result directories use ``<sample_id>``.  Reading only the direct
+        # path silently lost the language, so a sanitizer differential was
+        # reclassified as a generic semantic differential during aggregation.
+        metadata_gt_dir = Path(__file__).resolve().parents[1] / "gt_results" / sample_dir.name
+        try:
+            from evaluator.gt_paths import resolve_gt_dir
+
+            metadata_gt_dir = resolve_gt_dir(
+                sample_dir.name,
+                gt_root=Path(__file__).resolve().parents[1] / "gt_results",
+                require=False,
             )
+        except Exception:
+            pass
+        for name in ("sample_info.json", "ground_truth.json"):
+            candidate = _read_json(metadata_gt_dir / name, {})
             if not isinstance(candidate, dict):
                 continue
             if not language:
@@ -681,7 +759,7 @@ def unified_from_reports(
             "reachability.unified.v2",
             "issue_generation.reachability.v2",
         }
-        and checkpoint_report.get("candidates")
+        and isinstance(checkpoint_report.get("candidates"), list)
     ):
         # Older checkpoint writers stored ``location`` and ``assertion`` as
         # flat stage maps.  Normalize those rows before applying the unified

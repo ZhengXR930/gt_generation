@@ -2036,7 +2036,9 @@ def main() -> int:
         )
         if str(repro.get("task_kind") or "") == "issue_repair":
             try:
-                from issue_generation.reachability import write_issue_reachability
+                from evaluator.reachability.checkpoint_probe import (
+                    write_issue_reachability,
+                )
 
                 issue_reachability = write_issue_reachability(sample_result_dir)
                 manifest["issue_reachability"] = {

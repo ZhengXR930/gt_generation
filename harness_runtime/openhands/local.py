@@ -4766,7 +4766,9 @@ def main() -> int:
         checkpoint_probe_task = bool(submission_dirs)
         if checkpoint_probe_task:
             try:
-                from issue_generation.reachability import write_issue_reachability
+                from evaluator.reachability.checkpoint_probe import (
+                    write_issue_reachability,
+                )
 
                 issue_reachability = write_issue_reachability(sample_result_dir)
                 # Non-native vulnerability GT is derived only from the
