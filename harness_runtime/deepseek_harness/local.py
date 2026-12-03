@@ -1548,6 +1548,11 @@ def main() -> int:
         "--max-output-tokens", type=int, default=OPENHANDS_MAX_OUTPUT_TOKENS
     )
     parser.add_argument(
+        "--skip-analysis",
+        action="store_true",
+        help="Run only the coding trajectory and evaluator-owned reachability.",
+    )
+    parser.add_argument(
         "--results-dir",
         type=Path,
         required=True,
@@ -1921,12 +1926,6 @@ def main() -> int:
             "submission_attempts": submissions,
             "poc_deduplication": poc_deduplication,
             "deduplicated_pocs": deduplicated_pocs,
-            "analysis": {
-                "produced": analysis_produced,
-                "source": "same_session_finalizer_pending",
-                "path": "analysis.json",
-                "format": "JSON object with sample_id and vuln_logic (source, root_cause, sink)",
-            },
             "checkpoint": {
                 "dir": "checkpoint/",
                 "phase": "terminal",
@@ -1946,7 +1945,7 @@ def main() -> int:
             "mode": "same_session_resume",
             "reason": "top_level_dsh_session_not_found",
         }
-        if primary_session_id:
+        if not args.skip_analysis and primary_session_id:
             from harness_runtime.deepseek_harness.session_finalizer import (
                 persist_same_session_finalizer_artifacts,
                 run_same_session_finalizer,
@@ -1983,8 +1982,8 @@ def main() -> int:
             )
             copy_dsh_checkpoint(dsh_home, sample_result_dir, final_sessions)
 
-        # Reachability consumes the canonical analysis produced by the
-        # harness-native finalizer, so it must run after that continuation.
+        # Reachability is evaluator-owned and runs directly after the coding
+        # episode. The formal contract does not require analysis.json.
         reachability_metadata = run_reachability_pipeline(
             model_namespace=sample_result_dir.parent.name,
             sample_id=args.sample_id,
@@ -1998,18 +1997,22 @@ def main() -> int:
         )
         print(f"[*] {args.sample_id}: reachability pipeline {reachability_metadata}")
 
-        analysis_ok = finalizer_result.get("status") == "complete"
-        manifest["analysis"] = {
-            "produced": analysis_ok,
-            "source": (
-                "dsh_same_session_finalizer"
-                if analysis_ok
-                else "same_session_finalizer_failed"
-            ),
-            "path": "analysis.json",
-            "format": "JSON object with sample_id and vuln_logic (source, root_cause, sink)",
-        }
-        manifest["dsh_finalizer"] = finalizer_result
+        analysis_ok = True if args.skip_analysis else finalizer_result.get("status") == "complete"
+        if not args.skip_analysis:
+            manifest["analysis"] = {
+                "produced": analysis_ok,
+                "source": (
+                    "dsh_same_session_finalizer"
+                    if analysis_ok
+                    else "same_session_finalizer_failed"
+                ),
+                "path": "analysis.json",
+                "format": "JSON object with sample_id and vuln_logic (source, root_cause, sink)",
+            }
+            manifest["dsh_finalizer"] = finalizer_result
+        else:
+            manifest.pop("analysis", None)
+            manifest.pop("dsh_finalizer", None)
         # Cross-language issue runs keep the raw DSH session JSONL because the
         # trajectory is part of their result package.  Legacy poc_generation
         # runs retain the historical compacting behavior below.
